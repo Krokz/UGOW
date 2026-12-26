@@ -93,7 +93,7 @@ Compiled-in LSM hooks enforce on the devices userspace has registered:
 **Trade-offs:**
 
 - Same kernel-level enforcement as BPF mode
-- Requires a custom WSL2 kernel build, and is **experimental and unverified** -- see [kmod](kmod.md)
+- Requires a custom WSL2 kernel build, and is **experimental** -- see [kmod](kmod.md)
 - RCU-based hash table for lock-free reads on the hot path
 - Enforcement is opt-in per device: nothing is gated until a device is registered via securityfs, so enabling the LSM cannot by itself make a filesystem read-only
 - Root exemption is a build-time choice (`CONFIG_SECURITY_UGOW_ROOT_EXEMPT`, default `y`)
@@ -126,7 +126,9 @@ All backends share a single SQLite database at `/var/lib/ugow/wperm.db`.
 - **Idempotent**: granting the same path twice is a no-op
 - **Normalized**: paths are canonicalized before being stored or looked up, so trailing slashes and redundant separators resolve to the same grant. The ancestor walk never produces a trailing slash, so an unnormalized key would be a row that could never match
 
-A second table, `dac_modes`, records the original Unix mode of any path whose permissions BPF mode had to widen, so `ugow deny` can restore it rather than leaving the path world-writable after the hooks stop applying.
+A second table, `dac_modes`, records the original Unix mode of any path whose permissions BPF mode had to widen, so `ugow deny` can restore it rather than leaving the path world-writable after the hooks stop applying. `setup.sh --uninstall` restores any that are left.
+
+A third table, `bpf_keys`, records the inode and device each BPF grant was given, so `ugow deny` can remove the right map entry after the directory has been renamed or deleted.
 
 ### Caching
 
@@ -174,7 +176,7 @@ Because BPF grants are inode-keyed, this makes `ugow allow` on a nonexistent pat
 
 Grants in the BPF map and the kmod's hash table live in kernel memory and are lost on every `wsl --shutdown`. `ugow-sync.service` is installed and enabled by default, is conditional on either backend's control file existing, and runs `ugow sync` to replay the SQLite store at boot.
 
-BPF mode needs one more step: pins live in a tmpfs and device numbers are reassigned on each restart, so managed drive letters are recorded in `/var/lib/ugow/drives` and `ugow-bpf.service` runs `ugow_manage.py restore-devices` before syncing grants. Without it, drives other than C: would come back unenforced while still carrying the permissions `ugow allow` widened for them.
+Drives need replaying too: BPF pins live in a tmpfs and device numbers are reassigned on each restart, so managed drive letters are recorded in `/var/lib/ugow/drives` and `ugow-bpf.service` runs `ugow_manage.py restore-devices` before syncing grants; in kmod mode, `ugow sync` re-registers them itself. Drives that are not mounted are skipped. Without it, drives other than C: would come back unenforced while still carrying the permissions `ugow allow` widened for them.
 
 ## Project Layout
 
@@ -200,6 +202,7 @@ tests/
   test_permstore.py     Permission store unit tests
   test_shim_ops.py      FUSE shim operation tests
   test_cli.py           CLI and integration tests
+  test_bpf_manage.py    BPF manager tests (bpftool faked)
   test_path_conversion.py  Path conversion tests
   test_security.py      Denial and privilege-bit regression tests
 ```

@@ -5,10 +5,10 @@ VFS layer, on the mounted filesystems userspace has registered for enforcement
 -- in practice the Windows drives WSL2 mounts under `/mnt`. Unlike the FUSE
 shim, this cannot be bypassed from userspace.
 
-> **Experimental and unverified:** this backend is not covered by `setup.sh` and
-> has never been booted. CI compiles it into WSL's 6.6 and 6.18 kernel trees,
-> but nothing below has been validated on a running kernel -- treat it as
-> intent rather than observed behaviour.
+> **Experimental:** this backend is not covered by `setup.sh` and has never been
+> run on WSL2 itself. CI compiles it into WSL's 6.6 and 6.18 kernel trees, and
+> `ugow-verify.sh` passes on both kernels in QEMU, with 9p and virtiofs shares
+> standing in for Windows drives.
 
 > **Note:** This requires a custom WSL2 kernel build. For stock kernels, use
 > the [BPF mode](../bpf/README.md) instead -- it provides the same kernel-level
@@ -163,8 +163,9 @@ sudo ugow allow 9500 /mnt/c/data
 sudo ugow deny  9500 /mnt/c/data
 ```
 
-Because the device is resolved with `stat()`, grants and revokes through the CLI
-need the path to exist even though the grant itself is stored as a string.
+Because the device is resolved with `stat()`, granting through the CLI needs the
+path to exist even though the grant itself is stored as a string; `ugow deny`
+does not. `ugow mount <letter>` enforces a drive before it has any grants.
 
 ---
 
@@ -190,10 +191,10 @@ This runs `ugow sync` on every boot, replaying all SQLite grants into whichever
 kernel backend is present -- it activates when either the kmod's or the BPF
 backend's control file exists
 (`ConditionPathExists=|/sys/kernel/security/ugow/grant`,
-`ConditionPathExists=|/sys/fs/bpf/ugow/grants`). Device registration happens
-implicitly, since the CLI registers a grant's device before writing the grant.
-Grants whose path no longer exists are skipped and reported; they apply the next
-time `sync` runs.
+`ConditionPathExists=|/sys/fs/bpf/ugow/grants`). It also
+re-registers the drives recorded by `ugow mount` and `ugow allow`. Grants whose
+path is missing or whose drive is not mounted are skipped and reported; they
+apply the next time `sync` runs.
 
 ### Option B: manual sync
 
@@ -221,6 +222,8 @@ The LSM hooks into the kernel's VFS layer at these points:
 | `inode_rmdir` | Parent W-bit for directory removal |
 | `inode_rename` | Source parent W-bit + destination parent W-bit |
 | `inode_setattr` | W-bit for `chmod`, `chown`, `truncate`, and explicit timestamp changes |
+| `inode_setxattr`, `inode_removexattr` | W-bit for changing extended attributes |
+| `inode_set_acl`, `inode_remove_acl` | W-bit for changing POSIX ACLs |
 
 `inode_link` checks both ends because the ancestor walk starts from whichever
 name is used: without the source check, linking a protected file into a granted

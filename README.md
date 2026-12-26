@@ -127,12 +127,12 @@ This stops all services, removes installed files and BPF pins, and reloads syste
 | **Performance overhead** | Moderate (user/kernel bounce) | Near zero | Near zero |
 | **WSL automount** | Disabled (UGOW mounts drives) | Left enabled (BPF enforces on real mount) | Left enabled |
 | **Root bypasses enforcement?** | No (remapped to launching user) | Yes (uid 0 is always allowed) | Build-time choice: `CONFIG_SECURITY_UGOW_ROOT_EXEMPT` (default `y`) |
-| **Multi-drive** | `ugow mount d` | `ugow mount d` | Per-device opt-in via securityfs `devices` |
+| **Multi-drive** | `ugow mount d` | `ugow mount d` | `ugow mount d` |
 | **Grant interface** | SQLite | SQLite + BPF map | SQLite + securityfs |
 
 **FUSE and BPF are mutually exclusive.** The FUSE shim's own I/O to the backing filesystem would be blocked by BPF hooks, and BPF cannot see through the FUSE device. The installer detects conflicts and refuses to install if the other mode is active.
 
-The **kmod** (`kmod/ugow_lsm.c`) is a standalone option for custom WSL2 kernel builds. It is **experimental and unverified** -- it is not covered by the installer and has not been compiled or booted against a real kernel. See [docs/kmod.md](docs/kmod.md) for the build steps and the securityfs interface. The CLI auto-detects it via `/sys/kernel/security/ugow/`, registers the drive's device, and syncs grants to securityfs on `allow`/`deny`.
+The **kmod** (`kmod/ugow_lsm.c`) is a standalone option for custom WSL2 kernel builds. It is **experimental** -- it is not covered by the installer and has never been run on WSL2 itself, only on WSL kernels in QEMU. See [docs/kmod.md](docs/kmod.md) for the build steps and the securityfs interface. The CLI auto-detects it via `/sys/kernel/security/ugow/`, registers the drive's device, and syncs grants to securityfs on `allow`/`deny`.
 
 ---
 
@@ -258,8 +258,8 @@ Compiled-in LSM hooks enforce on the devices userspace has registered:
 - **Path conversion** -- Linux paths under `/mnt/<drive>/...` are translated to Windows paths (e.g. `C:\...`) for ACL mirroring commands. Only a single-letter component counts as a drive, so real WSL mounts such as `/mnt/wsl` and `/mnt/wslg` are left alone.
 - **Backend detection** -- the CLI auto-detects active backends (BPF via `/sys/fs/bpf/ugow/grants`, kmod via `/sys/kernel/security/ugow/grant`) and syncs grants to all active backends on `allow`/`deny`.
 - **Atomic grants** -- `ugow allow` pushes to the active kernel backends *before* committing to SQLite and aborts with a non-zero exit if any of them refuses, so `ugow check` can never report a permission the kernel will deny. `ugow deny` runs in the opposite order (SQLite first), erring toward denial if a backend fails.
-- **DAC restoration** (BPF mode) -- `ugow allow` widens a path's Unix mode when it would block writes before the LSM hooks even run, records the original mode, and `ugow deny` restores it once no UID holds a grant on that path.
-- **Boot-time replay** -- kernel grants live in kernel memory, so `ugow-sync.service` is installed and enabled by default and replays SQLite into the active kernel backend at boot. In BPF mode the managed drive letters are recorded in `/var/lib/ugow/drives` and re-registered by `ugow_manage.py restore-devices`, since device numbers are reassigned on every WSL restart.
+- **DAC restoration** (BPF mode) -- `ugow allow` widens a path's Unix mode when it would block writes before the LSM hooks even run, records the original mode, and `ugow deny` restores it once no UID holds a grant on that path. Uninstalling restores the rest.
+- **Boot-time replay** -- kernel grants live in kernel memory, so `ugow-sync.service` is installed and enabled by default and replays SQLite into the active kernel backend at boot. The managed drive letters are recorded in `/var/lib/ugow/drives` and re-registered at boot too, since device numbers are reassigned on every WSL restart. A drive that is not mounted is skipped.
 
 ---
 
@@ -301,6 +301,7 @@ tests/
   test_permstore.py     Permission store unit tests
   test_shim_ops.py      FUSE shim operation tests
   test_cli.py           CLI and integration tests
+  test_bpf_manage.py    BPF manager tests (bpftool faked)
   test_path_conversion.py  Path conversion tests
   test_security.py      Denial and privilege-bit regression tests
 ```

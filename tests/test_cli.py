@@ -480,6 +480,7 @@ class TestMissingHelperBinary:
             raise FileNotFoundError("bpftool")
 
         monkeypatch.setattr("subprocess.run", boom)
+        monkeypatch.setattr("cli.on_root_fs", lambda p: False)
         target = tmp_path / "x"
         target.mkdir()
         err = _bpf_grant(1000, str(target))
@@ -507,7 +508,7 @@ class TestBpfMountResync:
 
         monkeypatch.setattr("os.getuid", lambda: 0)
         monkeypatch.setattr("cli._detect_mode", lambda: "bpf")
-        monkeypatch.setattr("cli.os.path.isdir", lambda p: True)
+        monkeypatch.setattr("cli.is_mounted_drive", lambda p: True)
         monkeypatch.setattr("cli._run", run)
         record.rcs = {}
         return record
@@ -542,6 +543,149 @@ class TestBpfMountResync:
         with pytest.raises(SystemExit):
             cmd_mount(self._args())
         assert len(calls) == 1
+
+
+class TestBpfRevokeAfterRename:
+    @pytest.fixture()
+    def deleted(self, monkeypatch, tmp_path):
+        """Keys passed to `bpftool map delete`, as (ino, dev)."""
+        keys = []
+        monkeypatch.setattr("os.getuid", lambda: 0)
+        monkeypatch.setattr("cli._bpf_active", lambda: True)
+        monkeypatch.setattr("cli._kmod_active", lambda: False)
+        monkeypatch.setattr("cli._bpf_grant", lambda uid, path: None)
+        monkeypatch.setattr("cli._bpf_delete",
+                            lambda uid, ino, dev: keys.append((ino, dev)))
+        return keys
+
+    @staticmethod
+    def _args(tmp_path, path):
+        return types.SimpleNamespace(db=str(tmp_path / "keys.db"), mirror_acl=False,
+                                     user="1000", path=str(path))
+
+    def test_recorded_key_is_deleted(self, deleted, tmp_path):
+        from cli import _bpf_key, cmd_allow, cmd_deny
+
+        target = tmp_path / "data"
+        target.mkdir()
+        key = _bpf_key(target)
+        cmd_allow(self._args(tmp_path, target))
+        target.rename(tmp_path / "away")
+        cmd_deny(self._args(tmp_path, target))
+        assert deleted == [key]
+
+    def test_key_is_kept_while_granted_under_its_new_name(self, deleted, tmp_path):
+        from cli import cmd_allow, cmd_deny
+
+        target, away = tmp_path / "data", tmp_path / "away"
+        target.mkdir()
+        cmd_allow(self._args(tmp_path, target))
+        target.rename(away)
+        cmd_allow(self._args(tmp_path, away))
+        cmd_deny(self._args(tmp_path, target))
+        assert deleted == []
+
+    def test_regrant_of_a_recreated_directory_drops_the_old_key(self, deleted, tmp_path):
+        from cli import _bpf_key, cmd_allow
+
+        target = tmp_path / "data"
+        target.mkdir()
+        key = _bpf_key(target)
+        cmd_allow(self._args(tmp_path, target))
+        target.rename(tmp_path / "away")
+        target.mkdir()
+        cmd_allow(self._args(tmp_path, target))
+        assert deleted == [key]
+
+
+class TestKmodDrives:
+    """The kmod backend against a directory standing in for securityfs."""
+
+    @pytest.fixture()
+    def kmod(self, monkeypatch, tmp_path):
+        fs = tmp_path / "securityfs"
+        fs.mkdir()
+        for name in ("grant", "revoke", "grants", "devices"):
+            (fs / name).write_text("")
+        monkeypatch.setattr("os.getuid", lambda: 0)
+        monkeypatch.setattr("cli.KMOD_SECURITYFS", str(fs))
+        monkeypatch.setattr("cli._bpf_active", lambda: False)
+        monkeypatch.setattr("cli._fuse_installed", lambda: False)
+        monkeypatch.setattr("permstore.DRIVES_FILE", str(tmp_path / "drives"))
+        return fs
+
+    @staticmethod
+    def _args(tmp_path, **kwargs):
+        return types.SimpleNamespace(db=str(tmp_path / "kmod.db"), mirror_acl=False,
+                                     **kwargs)
+
+    def test_mount_refuses_a_plain_directory(self, kmod, monkeypatch, tmp_path, capsys):
+        from cli import cmd_mount
+
+        monkeypatch.setattr("cli.is_mounted_drive", lambda p: False)
+        with pytest.raises(SystemExit) as exc:
+            cmd_mount(self._args(tmp_path, drive="d"))
+        assert exc.value.code == 1
+        assert "no drive is mounted at /mnt/d" in capsys.readouterr().err
+        assert (kmod / "devices").read_text() == ""
+
+    def test_mount_and_unmount_record_the_drive(self, kmod, monkeypatch, tmp_path):
+        from cli import cmd_mount, cmd_unmount, read_drives
+
+        monkeypatch.setattr("cli.is_mounted_drive", lambda p: True)
+        monkeypatch.setattr("cli.on_root_fs", lambda p: False)
+        monkeypatch.setattr("cli._kmod_key", lambda p, must_exist=True: ("0:52", "/"))
+        cmd_mount(self._args(tmp_path, drive="d"))
+        assert (kmod / "devices").read_text() == "+0:52\n"
+        assert read_drives() == ["d"]
+
+        (kmod / "devices").write_text("0:52\n")
+        cmd_unmount(self._args(tmp_path, drive="d"))
+        assert (kmod / "devices").read_text() == "-0:52\n"
+        assert read_drives() == []
+
+    def test_grant_on_the_root_filesystem_is_refused(self, kmod, monkeypatch, tmp_path):
+        from cli import cmd_allow
+
+        monkeypatch.setattr("cli.on_root_fs", lambda p: True)
+        with pytest.raises(SystemExit):
+            cmd_allow(self._args(tmp_path, user="1000", path=str(tmp_path)))
+        assert (kmod / "devices").read_text() == ""
+
+    def test_sync_skips_a_drive_that_is_not_mounted(self, kmod, monkeypatch, tmp_path):
+        from cli import cmd_sync
+
+        monkeypatch.setattr("cli.on_root_fs", lambda p: True)
+        PermStore(db_path=str(tmp_path / "kmod.db")).grant(str(tmp_path), 1000)
+        cmd_sync(self._args(tmp_path))
+        assert (kmod / "devices").read_text() == ""
+        assert (kmod / "grant").read_text() == ""
+
+    def test_sync_does_not_reenforce_an_unmounted_drive(self, kmod, monkeypatch, tmp_path):
+        from cli import cmd_sync, write_drives
+
+        monkeypatch.setattr("cli.on_root_fs", lambda p: False)
+        monkeypatch.setattr("cli._drive_letter", lambda p: "d")
+        write_drives([])
+        PermStore(db_path=str(tmp_path / "kmod.db")).grant(str(tmp_path), 1000)
+        cmd_sync(self._args(tmp_path))
+        assert (kmod / "devices").read_text() == ""
+        assert (kmod / "grant").read_text().startswith("1000 ")
+
+    def test_revoke_works_once_the_path_is_gone(self, kmod, tmp_path):
+        from cli import _kmod_key, _kmod_write
+
+        gone = str(tmp_path / "gone")
+        dev, rel = _kmod_key(gone, must_exist=False)
+        (kmod / "grants").write_text(f"1000\t{dev}\t{rel}\n")
+        assert _kmod_write("revoke", 1000, gone) is None
+        assert (kmod / "revoke").read_text() == f"1000 {dev} {rel}\n"
+
+    def test_revoking_a_grant_the_kmod_does_not_hold_succeeds(self, kmod, tmp_path):
+        from cli import _kmod_write
+
+        assert _kmod_write("revoke", 1000, str(tmp_path)) is None
+        assert (kmod / "revoke").read_text() == ""
 
 
 class TestAclCleanup:

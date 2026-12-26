@@ -476,8 +476,8 @@ static int ugow_inode_setattr(struct dentry *dentry, struct iattr *attr)
 }
 
 /*
- * Extended attributes carry ACLs and capabilities, so writing them is a
- * privileged metadata change like chmod.
+ * Extended attributes carry capabilities, so writing them is a privileged
+ * metadata change like chmod.
  */
 static int ugow_inode_setxattr(struct mnt_idmap *idmap, struct dentry *dentry,
 			       const char *name, const void *value,
@@ -488,6 +488,19 @@ static int ugow_inode_setxattr(struct mnt_idmap *idmap, struct dentry *dentry,
 
 static int ugow_inode_removexattr(struct mnt_idmap *idmap,
 				  struct dentry *dentry, const char *name)
+{
+	return ugow_gate(dentry->d_sb, dentry);
+}
+
+/* POSIX ACLs have had their own hooks since 6.2, separate from setxattr. */
+static int ugow_inode_set_acl(struct mnt_idmap *idmap, struct dentry *dentry,
+			      const char *acl_name, struct posix_acl *kacl)
+{
+	return ugow_gate(dentry->d_sb, dentry);
+}
+
+static int ugow_inode_remove_acl(struct mnt_idmap *idmap,
+				 struct dentry *dentry, const char *acl_name)
 {
 	return ugow_gate(dentry->d_sb, dentry);
 }
@@ -791,6 +804,8 @@ static struct security_hook_list ugow_hooks[] __ro_after_init = {
 	LSM_HOOK_INIT(inode_setattr,   ugow_inode_setattr),
 	LSM_HOOK_INIT(inode_setxattr,  ugow_inode_setxattr),
 	LSM_HOOK_INIT(inode_removexattr, ugow_inode_removexattr),
+	LSM_HOOK_INIT(inode_set_acl,   ugow_inode_set_acl),
+	LSM_HOOK_INIT(inode_remove_acl, ugow_inode_remove_acl),
 };
 
 static void __init ugow_remove_securityfs(void)

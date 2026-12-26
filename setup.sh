@@ -140,6 +140,13 @@ BANNER
     sudo rm -f /etc/systemd/system/wsl-fuse-shim@.service
   fi
 
+  # Put back the permissions BPF mode widened for grants, while the hooks still
+  # apply: once they are gone, a widened mode is open to every user.
+  if [[ -x "$VE/venv/bin/python" && -f "$UGOW_LIB/ugow_manage.py" ]]; then
+    sudo "$VE/venv/bin/python" "$UGOW_LIB/ugow_manage.py" restore-modes \
+      || echo "  Warning: some folders kept the wider permissions listed above." >&2
+  fi
+
   # Stop and disable BPF unit
   if systemctl list-unit-files ugow-bpf.service &>/dev/null; then
     sudo systemctl disable --now ugow-bpf.service 2>/dev/null || true
