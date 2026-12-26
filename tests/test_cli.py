@@ -480,6 +480,7 @@ class TestMissingHelperBinary:
             raise FileNotFoundError("bpftool")
 
         monkeypatch.setattr("subprocess.run", boom)
+        monkeypatch.setattr("cli.on_root_fs", lambda p: False)
         target = tmp_path / "x"
         target.mkdir()
         err = _bpf_grant(1000, str(target))
@@ -542,6 +543,59 @@ class TestBpfMountResync:
         with pytest.raises(SystemExit):
             cmd_mount(self._args())
         assert len(calls) == 1
+
+
+class TestBpfRevokeAfterRename:
+    @pytest.fixture()
+    def deleted(self, monkeypatch, tmp_path):
+        """Keys passed to `bpftool map delete`, as (ino, dev)."""
+        keys = []
+        monkeypatch.setattr("os.getuid", lambda: 0)
+        monkeypatch.setattr("cli._bpf_active", lambda: True)
+        monkeypatch.setattr("cli._kmod_active", lambda: False)
+        monkeypatch.setattr("cli._bpf_grant", lambda uid, path: None)
+        monkeypatch.setattr("cli._bpf_delete",
+                            lambda uid, ino, dev: keys.append((ino, dev)))
+        return keys
+
+    @staticmethod
+    def _args(tmp_path, path):
+        return types.SimpleNamespace(db=str(tmp_path / "keys.db"), mirror_acl=False,
+                                     user="1000", path=str(path))
+
+    def test_recorded_key_is_deleted(self, deleted, tmp_path):
+        from cli import _bpf_key, cmd_allow, cmd_deny
+
+        target = tmp_path / "data"
+        target.mkdir()
+        key = _bpf_key(target)
+        cmd_allow(self._args(tmp_path, target))
+        target.rename(tmp_path / "away")
+        cmd_deny(self._args(tmp_path, target))
+        assert deleted == [key]
+
+    def test_key_is_kept_while_granted_under_its_new_name(self, deleted, tmp_path):
+        from cli import cmd_allow, cmd_deny
+
+        target, away = tmp_path / "data", tmp_path / "away"
+        target.mkdir()
+        cmd_allow(self._args(tmp_path, target))
+        target.rename(away)
+        cmd_allow(self._args(tmp_path, away))
+        cmd_deny(self._args(tmp_path, target))
+        assert deleted == []
+
+    def test_regrant_of_a_recreated_directory_drops_the_old_key(self, deleted, tmp_path):
+        from cli import _bpf_key, cmd_allow
+
+        target = tmp_path / "data"
+        target.mkdir()
+        key = _bpf_key(target)
+        cmd_allow(self._args(tmp_path, target))
+        target.rename(tmp_path / "away")
+        target.mkdir()
+        cmd_allow(self._args(tmp_path, target))
+        assert deleted == [key]
 
 
 class TestAclCleanup:

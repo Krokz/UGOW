@@ -258,8 +258,8 @@ Compiled-in LSM hooks enforce on the devices userspace has registered:
 - **Path conversion** -- Linux paths under `/mnt/<drive>/...` are translated to Windows paths (e.g. `C:\...`) for ACL mirroring commands. Only a single-letter component counts as a drive, so real WSL mounts such as `/mnt/wsl` and `/mnt/wslg` are left alone.
 - **Backend detection** -- the CLI auto-detects active backends (BPF via `/sys/fs/bpf/ugow/grants`, kmod via `/sys/kernel/security/ugow/grant`) and syncs grants to all active backends on `allow`/`deny`.
 - **Atomic grants** -- `ugow allow` pushes to the active kernel backends *before* committing to SQLite and aborts with a non-zero exit if any of them refuses, so `ugow check` can never report a permission the kernel will deny. `ugow deny` runs in the opposite order (SQLite first), erring toward denial if a backend fails.
-- **DAC restoration** (BPF mode) -- `ugow allow` widens a path's Unix mode when it would block writes before the LSM hooks even run, records the original mode, and `ugow deny` restores it once no UID holds a grant on that path.
-- **Boot-time replay** -- kernel grants live in kernel memory, so `ugow-sync.service` is installed and enabled by default and replays SQLite into the active kernel backend at boot. In BPF mode the managed drive letters are recorded in `/var/lib/ugow/drives` and re-registered by `ugow_manage.py restore-devices`, since device numbers are reassigned on every WSL restart.
+- **DAC restoration** (BPF mode) -- `ugow allow` widens a path's Unix mode when it would block writes before the LSM hooks even run, records the original mode, and `ugow deny` restores it once no UID holds a grant on that path. Uninstalling restores the rest.
+- **Boot-time replay** -- kernel grants live in kernel memory, so `ugow-sync.service` is installed and enabled by default and replays SQLite into the active kernel backend at boot. The managed drive letters are recorded in `/var/lib/ugow/drives` and re-registered at boot too, since device numbers are reassigned on every WSL restart. A drive that is not mounted is skipped.
 
 ---
 
@@ -301,6 +301,7 @@ tests/
   test_permstore.py     Permission store unit tests
   test_shim_ops.py      FUSE shim operation tests
   test_cli.py           CLI and integration tests
+  test_bpf_manage.py    BPF manager tests (bpftool faked)
   test_path_conversion.py  Path conversion tests
   test_security.py      Denial and privilege-bit regression tests
 ```

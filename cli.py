@@ -32,7 +32,11 @@ from permstore import (  # noqa: E402
     DEFAULT_DB_PATH,
     PermStore,
     _path_ancestors,
+    is_mounted_drive,
     kernel_dev,
+    on_root_fs,
+    read_drives,
+    write_drives,
 )
 
 BPF_PIN = "/sys/fs/bpf/ugow"
@@ -120,21 +124,27 @@ def _run(cmd):
         )
 
 
-def _bpf_key_hex(uid, path):
-    """Encode the (ino, dev, uid) grant key, or None if the path is missing."""
-    try:
-        st = os.stat(path)
-    except OSError as e:
-        return None, str(e)
-    raw = struct.pack("=QII", st.st_ino, kernel_dev(st.st_dev), uid)
-    return " ".join(f"0x{b:02x}" for b in raw), None
+def _bpf_key(path):
+    """Return the (inode, kernel dev_t) that identifies *path* to the BPF map."""
+    st = os.stat(path)
+    return st.st_ino, kernel_dev(st.st_dev)
+
+
+def _bpf_key_hex(uid, ino, dev):
+    """Encode the (ino, dev, uid) grant key for bpftool."""
+    raw = struct.pack("=QII", ino, dev, uid)
+    return " ".join(f"0x{b:02x}" for b in raw)
 
 
 def _bpf_grant(uid, path):
     """Add a BPF map entry. Returns None on success or an error string."""
-    key_hex, err = _bpf_key_hex(uid, path)
-    if key_hex is None:
-        return (f"BPF grants are keyed by inode, so the path must exist: {err}")
+    try:
+        if on_root_fs(path):
+            return (f"{path} is on the root filesystem, not a mounted drive, "
+                    f"so no grant on it would ever apply")
+        key_hex = _bpf_key_hex(uid, *_bpf_key(path))
+    except OSError as e:
+        return f"BPF grants are keyed by inode, so the path must exist: {e}"
     result = _run(
         ["bpftool", "map", "update", "pinned", f"{BPF_PIN}/grants",
          "key", "hex"] + key_hex.split() + ["value", "hex", "0x01"]
@@ -145,14 +155,23 @@ def _bpf_grant(uid, path):
 
 
 def _bpf_revoke(uid, path):
-    """Delete a BPF map entry. Returns None on success or an error string."""
-    key_hex, err = _bpf_key_hex(uid, path)
-    if key_hex is None:
-        # Nothing to remove: an entry can only exist for a path that resolved.
+    """Delete the BPF map entry for what *path* leads to now.
+
+    Returns None on success or an error string. A path that has since been
+    renamed or deleted is covered by the key recorded when it was granted.
+    """
+    try:
+        key = _bpf_key(path)
+    except OSError:
         return None
+    return _bpf_delete(uid, *key)
+
+
+def _bpf_delete(uid, ino, dev):
+    """Delete one BPF map entry. Returns None on success or an error string."""
     result = _run(
         ["bpftool", "map", "delete", "pinned", f"{BPF_PIN}/grants",
-         "key", "hex"] + key_hex.split()
+         "key", "hex"] + _bpf_key_hex(uid, ino, dev).split()
     )
     if result.returncode != 0:
         stderr = result.stderr.strip()
@@ -268,11 +287,7 @@ def _relax_dac_for_bpf(store, path):
     a widened mode left behind after the hooks detach would be an open door.
     """
     try:
-        st = os.stat(path)
-        if st.st_mode & 0o222 == 0o222:
-            return
-        store.remember_dac_mode(path, st.st_mode)
-        os.chmod(path, st.st_mode | 0o222)
+        store.widen_dac(path)
     except OSError as e:
         print(f"  warning: could not relax DAC permissions on {path}: {e}",
               file=sys.stderr)
@@ -324,6 +339,13 @@ def cmd_allow(args):
 
     store.grant(path, uid)
     if _bpf_active():
+        # If the path was re-created since an earlier grant, this one has a
+        # new key and the old entry would otherwise stay in the map for good.
+        old = store.remember_bpf_key(path, uid, *_bpf_key(path))
+        if old:
+            err = _bpf_delete(uid, *old)
+            if err:
+                print(f"  warning: {err}", file=sys.stderr)
         _relax_dac_for_bpf(store, path)
 
     backends = _active_backends()
@@ -350,9 +372,16 @@ def cmd_deny(args):
 
     errors = []
     if _bpf_active():
+        # What the path leads to now, and what it led to when it was granted:
+        # they differ once the directory has been renamed or re-created.
         err = _bpf_revoke(uid, path)
         if err:
             errors.append(err)
+        for stored in {path, typed}:
+            key = store.forget_bpf_key(stored, uid)
+            err = _bpf_delete(uid, *key) if key else None
+            if err:
+                errors.append(err)
         _restore_dac_after_bpf(store, path)
     if _kmod_active():
         err = _kmod_write("revoke", uid, path)

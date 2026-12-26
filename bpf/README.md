@@ -138,6 +138,7 @@ sudo python3 ugow_manage.py revoke 9500 /mnt/c/data
 sudo python3 ugow_manage.py remove-device /mnt/d  # stop enforcing a drive
 sudo python3 ugow_manage.py sync                  # sync SQLite -> BPF map
 sudo python3 ugow_manage.py list                  # show BPF map entries
+sudo python3 ugow_manage.py restore-modes         # undo permissions widened by grants
 sudo python3 ugow_manage.py unload                # detach and unpin
 ```
 

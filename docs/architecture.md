@@ -126,7 +126,9 @@ All backends share a single SQLite database at `/var/lib/ugow/wperm.db`.
 - **Idempotent**: granting the same path twice is a no-op
 - **Normalized**: paths are canonicalized before being stored or looked up, so trailing slashes and redundant separators resolve to the same grant. The ancestor walk never produces a trailing slash, so an unnormalized key would be a row that could never match
 
-A second table, `dac_modes`, records the original Unix mode of any path whose permissions BPF mode had to widen, so `ugow deny` can restore it rather than leaving the path world-writable after the hooks stop applying.
+A second table, `dac_modes`, records the original Unix mode of any path whose permissions BPF mode had to widen, so `ugow deny` can restore it rather than leaving the path world-writable after the hooks stop applying. `setup.sh --uninstall` restores any that are left.
+
+A third table, `bpf_keys`, records the inode and device each BPF grant was given, so `ugow deny` can remove the right map entry after the directory has been renamed or deleted.
 
 ### Caching
 
@@ -200,6 +202,7 @@ tests/
   test_permstore.py     Permission store unit tests
   test_shim_ops.py      FUSE shim operation tests
   test_cli.py           CLI and integration tests
+  test_bpf_manage.py    BPF manager tests (bpftool faked)
   test_path_conversion.py  Path conversion tests
   test_security.py      Denial and privilege-bit regression tests
 ```

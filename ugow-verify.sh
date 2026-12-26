@@ -390,6 +390,17 @@ run_all() {
   section "Revocation"
   revoke "$W"
   expect EACCES "revoking the grant takes effect" write "$W/f-write"
+
+  # BPF grants follow the inode and kmod grants the path, so check both where
+  # the folder went and what took its place.
+  local M=$DIR/moved
+  mkdirs "$M"
+  grant "$M"
+  mv "$(raw "$M")" "$(raw "$M-away")"
+  revoke "$M"
+  mkdirs "$M"
+  expect EACCES "revoking after a rename: no access under the new name" create "$M-away/f"
+  expect EACCES "revoking after a rename: no access to a new folder under the old name" create "$M/f"
 }
 
 mode_specific() {
