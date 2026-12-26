@@ -297,6 +297,35 @@ int BPF_PROG(ugow_inode_removexattr, struct mnt_idmap *idmap,
 	return check_wbit_dentry(dentry, uid);
 }
 
+/*
+ * POSIX ACLs have had their own hooks since Linux 6.2 and no longer reach
+ * inode_setxattr or inode_removexattr.
+ */
+SEC("lsm/inode_set_acl")
+int BPF_PROG(ugow_inode_set_acl, struct mnt_idmap *idmap,
+	     struct dentry *dentry, const char *acl_name,
+	     struct posix_acl *kacl)
+{
+	if (!is_target_dentry(dentry))
+		return 0;
+	__u32 uid = current_fsuid();
+	if (uid == 0)
+		return 0;
+	return check_wbit_dentry(dentry, uid);
+}
+
+SEC("lsm/inode_remove_acl")
+int BPF_PROG(ugow_inode_remove_acl, struct mnt_idmap *idmap,
+	     struct dentry *dentry, const char *acl_name)
+{
+	if (!is_target_dentry(dentry))
+		return 0;
+	__u32 uid = current_fsuid();
+	if (uid == 0)
+		return 0;
+	return check_wbit_dentry(dentry, uid);
+}
+
 SEC("lsm/inode_create")
 int BPF_PROG(ugow_inode_create, struct inode *dir, struct dentry *dentry,
 	     umode_t mode)

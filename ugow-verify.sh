@@ -133,6 +133,9 @@ ops = {
     "utime-set": lambda: os.utime(a[0], (1_000_000_000, 1_000_000_000)),
     "utime-now": lambda: os.utime(a[0], None),
     "setxattr":  lambda: os.setxattr(a[0], "user.ugow_verify", b"1"),
+    # rwx for user, group and other: a minimal ACL, equivalent to mode 0777.
+    "setacl":    lambda: os.setxattr(a[0], "system.posix_acl_access", bytes.fromhex(
+        "02000000" "01000700ffffffff" "04000700ffffffff" "20000700ffffffff")),
 }
 try:
     ops[op]()
@@ -337,7 +340,7 @@ run_all() {
     "$W/f-mv3" "$L/f-out" "$W/f-mv5" "$W/f-leave" \
     "$W/f-chmod" "$L/f-chmod" "$W/f-utime" "$L/f-utime" \
     "$W/f-touch" "$L/f-touch" "$W/f-xattr" "$L/f-xattr" \
-    "$W/f-link" "$L/f-victim"
+    "$W/f-acl" "$L/f-acl" "$W/f-link" "$L/f-victim"
   grant "$W"
 
   section "Enforcement (uid $TEST_UID, grant on granted/ only)"
@@ -363,6 +366,7 @@ run_all() {
                                     utime-set "$W/f-utime"          -- "$L/f-utime"
   gated "touch timestamps to now"   utime-now "$W/f-touch"          -- "$L/f-touch"
   gated "set an xattr"              setxattr  "$W/f-xattr"          -- "$L/f-xattr"
+  gated "set a POSIX ACL"           setacl    "$W/f-acl"            -- "$L/f-acl"
   gated "hard link: an ungranted file cannot gain a name in a granted directory" \
                                     link      "$W/f-link" "$W/f-link2" -- "$L/f-victim" "$W/f-stolen"
   expect OK "a grant covers descendants" create "$W/sub/deeper/new"

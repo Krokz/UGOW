@@ -174,6 +174,8 @@ The LSM hooks into the kernel's VFS layer at these points:
 | `inode_rmdir` | Parent W-bit for directory removal |
 | `inode_rename` | Source parent W-bit + destination parent W-bit |
 | `inode_setattr` | W-bit for `chmod`, `chown`, `truncate`, and explicit timestamp changes |
+| `inode_setxattr`, `inode_removexattr` | W-bit for changing extended attributes |
+| `inode_set_acl`, `inode_remove_acl` | W-bit for changing POSIX ACLs |
 
 `inode_link` checks both ends because the ancestor walk starts from whichever name is used: without the source check, linking a protected file into a granted directory would make it writable through its second name. `inode_setattr` exists for the same reason `chmod` is gated in the FUSE shim -- ungated, it would let any caller re-mode files they hold no grant on.
 
