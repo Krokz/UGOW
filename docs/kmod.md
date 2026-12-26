@@ -1,7 +1,7 @@
 # Kernel Module
 
-!!! danger "Experimental and unverified"
-    The kernel module backend is **not covered by the installer** and has **never been booted**. CI compiles it into WSL's 6.6 and 6.18 kernel trees, but nothing here has been validated on a running kernel -- treat every claim below as intent rather than observed behaviour. For kernel-level enforcement today, use [BPF mode](bpf.md).
+!!! danger "Experimental"
+    The kernel module backend is **not covered by the installer** and has **never been run on WSL2 itself**. CI compiles it into WSL's 6.6 and 6.18 kernel trees, and `ugow-verify.sh` passes on both kernels in QEMU, with 9p and virtiofs shares standing in for Windows drives. For kernel-level enforcement today, use [BPF mode](bpf.md).
 
 A Linux Security Module that enforces W-bit permissions directly in the kernel VFS layer, on the mounted filesystems userspace has registered for enforcement -- in practice the Windows drives WSL2 mounts under `/mnt`.
 
@@ -149,14 +149,14 @@ cat /sys/kernel/security/ugow/grants
 cat /sys/kernel/security/ugow/devices
 ```
 
-The `ugow` CLI auto-detects the kmod backend, resolves the mountpoint and device for you, registers the device on the first grant, and writes the relative path:
+The `ugow` CLI auto-detects the kmod backend, resolves the mountpoint and device for you, registers the device on the first grant or with `ugow mount <letter>`, and writes the relative path:
 
 ```bash
 sudo ugow allow 9500 /mnt/c/data
 sudo ugow deny  9500 /mnt/c/data
 ```
 
-Because the device has to be resolved with `stat()`, kmod grants and revokes through the CLI need the path to exist even though the grant itself is stored as a string. `ugow sync` skips and reports grants whose path is currently missing; they apply the next time it runs.
+Because the device has to be resolved with `stat()`, granting through the CLI needs the path to exist even though the grant itself is stored as a string; `ugow deny` does not. The CLI refuses paths on the root filesystem, since enforcing there would lock out every non-root user. `ugow sync` skips and reports grants whose path is missing or whose drive is not mounted; they apply the next time it runs.
 
 ## How It Works
 
@@ -185,7 +185,7 @@ The hooks are armed at LSM init, and the securityfs interface is created later f
 
 ## Persistence Across Reboots
 
-The grant table lives in kernel memory and is lost on every `wsl --shutdown`. `ugow-sync.service` -- installed and enabled by default by `setup.sh`, and conditional on `/sys/kernel/security/ugow/grant` existing -- runs `ugow sync` at boot to replay the SQLite store. Device registration happens implicitly, since the CLI registers a grant's device before writing the grant.
+The grant table lives in kernel memory and is lost on every `wsl --shutdown`. `ugow-sync.service` -- installed and enabled by default by `setup.sh`, and conditional on `/sys/kernel/security/ugow/grant` existing -- runs `ugow sync` at boot to replay the SQLite store. It also re-registers the drives recorded in `/var/lib/ugow/drives` by `ugow mount` and `ugow allow`.
 
 ## Overhead and correctness vs BPF
 

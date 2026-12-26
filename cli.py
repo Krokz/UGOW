@@ -217,8 +217,11 @@ def _mount_point(path):
         path = parent
 
 
-def _kmod_key(path):
+def _kmod_key(path, must_exist=True):
     """Return (dev, superblock-relative path) for *path*.
+
+    With must_exist=False the device comes from the nearest existing ancestor,
+    so a grant can still be named after its directory was renamed or deleted.
 
     The kmod derives a dentry's path with dentry_path_raw(), which stops at the
     filesystem root -- so /mnt/c/docker is /docker there. Grants must be
@@ -228,7 +231,10 @@ def _kmod_key(path):
     # The kmod renders the dentry the kernel resolved, so the path it is sent
     # must be resolved too -- including grants stored before paths were.
     path = os.path.realpath(path)
-    st = os.stat(path)
+    present = path
+    while not must_exist and not os.path.lexists(present):
+        present = os.path.dirname(present)
+    st = os.stat(present)
     dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
     mount = _mount_point(path)
     rel = path if mount == "/" else path[len(mount):]
@@ -255,23 +261,72 @@ def _kmod_register_device(path):
     """Register the device backing *path* for enforcement."""
     try:
         dev, _ = _kmod_key(path)
+        if on_root_fs(path):
+            return (f"{path} is on the root filesystem, not a mounted drive; "
+                    f"enforcing there would lock out every non-root user")
     except OSError as e:
         return f"kmod device registration failed: {e}"
     return _kmod_securityfs_write("devices", f"+{dev}")
 
 
-def _kmod_write(action, uid, path):
+def _kmod_devices():
+    """Return the set of enforced devices, as "major:minor" strings."""
+    try:
+        with open(f"{KMOD_SECURITYFS}/devices") as f:
+            return set(f.read().split())
+    except OSError:
+        return set()
+
+
+def _kmod_grants():
+    """Return the grants the kmod holds, as (uid, "major:minor", path)."""
+    with open(f"{KMOD_SECURITYFS}/grants") as f:
+        rows = [line.rstrip("\n").split("\t", 2) for line in f]
+    return {(int(uid), dev, rel) for uid, dev, rel in rows}
+
+
+def _kmod_write(action, uid, path, register=True):
     """Push a grant/revoke to the kmod. Returns an error string or None."""
     try:
-        dev, rel = _kmod_key(path)
+        dev, rel = _kmod_key(path, must_exist=action == "grant")
     except OSError as e:
         return f"kmod {action} needs the path to exist to resolve its device: {e}"
+    if action == "revoke":
+        # The kmod refuses to revoke a grant it does not hold, which is the
+        # state a revoke is after.
+        try:
+            if (uid, dev, rel) not in _kmod_grants():
+                return None
+        except OSError as e:
+            return f"kmod revoke failed: {e}"
     # A grant is meaningless unless the device is enforced.
-    if action == "grant":
+    elif register:
         err = _kmod_register_device(path)
         if err:
             return err
     return _kmod_securityfs_write(action, f"{uid} {dev} {rel}")
+
+
+def _drive_letter(path):
+    """Return the drive letter *path* is on (/mnt/<letter>/...), or None."""
+    parts = os.path.realpath(path).split("/")
+    if len(parts) > 2 and parts[1] == "mnt":
+        letter = parts[2]
+        if len(letter) == 1 and letter.isalpha():
+            return letter
+    return None
+
+
+def _kmod_drives(store):
+    """Drive letters the kmod should enforce, recorded or implied by grants.
+
+    Nothing is recorded on an install that predates `ugow mount` support for
+    the kmod; there, every drive that holds a grant is enforced.
+    """
+    drives = read_drives()
+    if drives is not None:
+        return set(drives)
+    return {_drive_letter(path) for path, _ in store.list_grants()} - {None}
 
 
 # ---------------------------------------------------------------------------
@@ -347,6 +402,11 @@ def cmd_allow(args):
             if err:
                 print(f"  warning: {err}", file=sys.stderr)
         _relax_dac_for_bpf(store, path)
+    if _kmod_active():
+        # The grant registered the drive's device, so record the drive too.
+        letter = _drive_letter(path)
+        if letter:
+            write_drives(_kmod_drives(store) | {letter})
 
     backends = _active_backends()
     print(f"Allowed: {username} (uid={uid}) can write to {path}")
@@ -483,20 +543,38 @@ def cmd_sync(args):
             failed = True
 
     if has_kmod:
+        drives = _kmod_drives(store)
+        for letter in sorted(drives):
+            mount_path = f"/mnt/{letter}"
+            if not is_mounted_drive(mount_path):
+                print(f"  {mount_path} is not mounted; run "
+                      f"'ugow mount {letter}' once it is", file=sys.stderr)
+                continue
+            err = _kmod_register_device(mount_path)
+            if err:
+                print(f"  {err}", file=sys.stderr)
+                failed = True
+
         skipped = 0
         for path, uid in grants:
-            err = _kmod_write("grant", uid, path)
-            if err is None:
-                synced["kmod"] += 1
-            elif not os.path.exists(path):
+            if not os.path.exists(path) or on_root_fs(path):
                 # Nothing to resolve a device from; the SQLite grant stands and
                 # will apply once the path exists and sync runs again.
                 skipped += 1
+                continue
+            # A drive missing from the recorded set was unmounted from UGOW:
+            # load its grants, but do not start enforcing on it again.
+            letter = _drive_letter(path)
+            register = letter is None or letter in drives
+            err = _kmod_write("grant", uid, path, register=register)
+            if err is None:
+                synced["kmod"] += 1
             else:
                 print(f"  {err}", file=sys.stderr)
                 failed = True
         print(f"  kmod: synced {synced['kmod']} grants"
-              + (f" ({skipped} skipped -- path missing)" if skipped else ""))
+              + (f" ({skipped} skipped -- path missing or drive not mounted)"
+                 if skipped else ""))
 
     if failed:
         print(f"\nSync finished with errors. Active backends: {', '.join(backends)}")
@@ -539,7 +617,7 @@ def cmd_list(args):
 
 
 # ---------------------------------------------------------------------------
-# Drive management (adapts to FUSE or BPF backend)
+# Drive management (adapts to the active backend)
 # ---------------------------------------------------------------------------
 
 UNIT_TEMPLATE = "wsl-fuse-shim@{}.service"
@@ -551,11 +629,13 @@ def _fuse_installed():
 
 
 def _detect_mode():
-    """Return 'fuse', 'bpf', or None."""
+    """Return 'fuse', 'bpf', 'kmod', or None."""
     if _fuse_installed():
         return "fuse"
     if _bpf_active():
         return "bpf"
+    if _kmod_active():
+        return "kmod"
     return None
 
 
@@ -594,12 +674,35 @@ def cmd_mount(args):
         else:
             sys.exit(result.returncode)
 
+    elif not is_mounted_drive(f"/mnt/{letter}"):
+        # Its mount point would be a plain directory on the root filesystem,
+        # and enforcing on that device locks non-root users out of the distro.
+        print(f"Error: no drive is mounted at /mnt/{letter}. Mount it first:\n"
+              f"  sudo mkdir -p /mnt/{letter} && sudo mount -t drvfs "
+              f"{letter.upper()}: /mnt/{letter} -o metadata",
+              file=sys.stderr)
+        sys.exit(1)
+
+    elif mode == "kmod":
+        mount_path = f"/mnt/{letter}"
+        err = _kmod_register_device(mount_path)
+        if err:
+            print(f"Error: {err}", file=sys.stderr)
+            sys.exit(1)
+        store = PermStore(db_path=args.db, mirror_acl=False)
+        write_drives(_kmod_drives(store) | {letter})
+        # Grants are filed under the device number, which a remount changes.
+        for path, uid in store.list_grants():
+            if _drive_letter(path) == letter and os.path.exists(path):
+                err = _kmod_write("grant", uid, path)
+                if err:
+                    print(f"Error: drive {letter.upper()}: is enforced, but "
+                          f"a grant on it failed: {err}", file=sys.stderr)
+                    sys.exit(1)
+        print(f"\nDrive {letter.upper()}: is now enforced by the UGOW kmod at {mount_path}")
+
     elif mode == "bpf":
         mount_path = f"/mnt/{letter}"
-        if not os.path.isdir(mount_path):
-            print(f"Error: {mount_path} does not exist or is not mounted.",
-                  file=sys.stderr)
-            sys.exit(1)
         result = _run([UGOW_PYTHON, UGOW_MANAGE, "add-device", mount_path])
         if result.returncode != 0:
             print(f"Error: {result.stderr.strip()}", file=sys.stderr)
@@ -653,6 +756,20 @@ def cmd_unmount(args):
             print(f"Error: {result.stderr.strip()}", file=sys.stderr)
             sys.exit(result.returncode)
 
+    elif mode == "kmod":
+        try:
+            dev, _ = _kmod_key(f"/mnt/{letter}")
+        except OSError:
+            dev = None   # unplugged; still drop it from the recorded set
+        if dev in _kmod_devices():
+            err = _kmod_securityfs_write("devices", f"-{dev}")
+            if err:
+                print(f"Error: {err}", file=sys.stderr)
+                sys.exit(1)
+        store = PermStore(db_path=args.db, mirror_acl=False)
+        write_drives(_kmod_drives(store) - {letter})
+        print(f"\nDrive {letter.upper()}: is no longer enforced by the UGOW kmod")
+
 
 def cmd_drives(args):
     require_root("drives")
@@ -681,8 +798,9 @@ def cmd_drives(args):
             status = f"{active} ({sub})"
             print(f"{letter.upper()}:      /mnt/{letter:<12} /mnt/.{letter}-backing       {status}")
 
-    elif mode == "bpf":
+    else:
         enforced = []
+        kmod_devs = _kmod_devices() if mode == "kmod" else set()
         for letter in "abcdefghijklmnopqrstuvwxyz":
             mount_path = f"/mnt/{letter}"
             if not os.path.isdir(mount_path):
@@ -690,6 +808,10 @@ def cmd_drives(args):
             try:
                 st = os.stat(mount_path)
             except OSError:
+                continue
+            if mode == "kmod":
+                if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in kmod_devs:
+                    enforced.append(letter)
                 continue
             dev_key = struct.pack("=I", kernel_dev(st.st_dev))
             key_hex = " ".join(f"0x{b:02x}" for b in dev_key)
@@ -701,13 +823,13 @@ def cmd_drives(args):
                 enforced.append(letter)
 
         if not enforced:
-            print("No UGOW-managed drives (BPF mode).")
+            print(f"No UGOW-managed drives ({mode.upper()} mode).")
             return
 
         print(f"{'Drive':<8} {'Mount':<16} {'Mode'}")
         print(f"{'─' * 7} {'─' * 15} {'─' * 10}")
         for letter in enforced:
-            print(f"{letter.upper()}:      /mnt/{letter:<12} BPF")
+            print(f"{letter.upper()}:      /mnt/{letter:<12} {mode.upper()}")
 
 
 # ---------------------------------------------------------------------------

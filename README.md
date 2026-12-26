@@ -127,12 +127,12 @@ This stops all services, removes installed files and BPF pins, and reloads syste
 | **Performance overhead** | Moderate (user/kernel bounce) | Near zero | Near zero |
 | **WSL automount** | Disabled (UGOW mounts drives) | Left enabled (BPF enforces on real mount) | Left enabled |
 | **Root bypasses enforcement?** | No (remapped to launching user) | Yes (uid 0 is always allowed) | Build-time choice: `CONFIG_SECURITY_UGOW_ROOT_EXEMPT` (default `y`) |
-| **Multi-drive** | `ugow mount d` | `ugow mount d` | Per-device opt-in via securityfs `devices` |
+| **Multi-drive** | `ugow mount d` | `ugow mount d` | `ugow mount d` |
 | **Grant interface** | SQLite | SQLite + BPF map | SQLite + securityfs |
 
 **FUSE and BPF are mutually exclusive.** The FUSE shim's own I/O to the backing filesystem would be blocked by BPF hooks, and BPF cannot see through the FUSE device. The installer detects conflicts and refuses to install if the other mode is active.
 
-The **kmod** (`kmod/ugow_lsm.c`) is a standalone option for custom WSL2 kernel builds. It is **experimental and unverified** -- it is not covered by the installer and has not been compiled or booted against a real kernel. See [docs/kmod.md](docs/kmod.md) for the build steps and the securityfs interface. The CLI auto-detects it via `/sys/kernel/security/ugow/`, registers the drive's device, and syncs grants to securityfs on `allow`/`deny`.
+The **kmod** (`kmod/ugow_lsm.c`) is a standalone option for custom WSL2 kernel builds. It is **experimental** -- it is not covered by the installer and has never been run on WSL2 itself, only on WSL kernels in QEMU. See [docs/kmod.md](docs/kmod.md) for the build steps and the securityfs interface. The CLI auto-detects it via `/sys/kernel/security/ugow/`, registers the drive's device, and syncs grants to securityfs on `allow`/`deny`.
 
 ---
 
