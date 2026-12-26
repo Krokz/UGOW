@@ -8,7 +8,10 @@ ARCH := $(shell uname -m | sed 's/x86_64/x86/' | sed 's/aarch64/arm64/')
 # out of the box.
 VMLINUX_H := vmlinux.h
 
+# Newer kernels are built with -fms-extensions and embed tagged structs as
+# anonymous members, so the generated vmlinux.h only parses with it as well.
 CFLAGS := -O2 -g -Wall \
+	-fms-extensions -Wno-microsoft-anon-tag \
 	-target bpf \
 	-D__TARGET_ARCH_$(ARCH) \
 	-I.
