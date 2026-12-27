@@ -162,13 +162,20 @@ sudo python3 ugow_manage.py unload                # detach and unpin
 - **Device filtering** -- only mounts registered via `add-device` trigger
   enforcement. This prevents accidental lockouts on system filesystems.
   Registered drive letters are recorded in `/var/lib/ugow/drives`, and
-  `restore-devices` re-registers them at boot: pins live in a tmpfs and device
-  numbers are reassigned on every `wsl --shutdown`, so a drive left out would
-  come back unenforced while still carrying the permissions `ugow allow` widened
+  `restore-devices` re-registers them at boot: pins and maps are lost on
+  every `wsl --shutdown`, so a drive left out would come back unenforced while still carrying the permissions `ugow allow` widened
   for it.
 
 - **Root exemption** -- uid 0 is always allowed through all hooks, preventing
   root lockout if the BPF maps are empty or misconfigured.
+
+- **Every mount of a drive counts as the drive** -- each 9p mount gets its own
+  device number, and WSL mounts every drive a second time for administrator
+  terminals. The hooks read the drive letter from the mount's options and use
+  `4095:<letter>` as the device, so enforcement and grants cover all mounts of
+  a managed drive. This applies to the distro running UGOW and its containers,
+  not to other distros. virtiofs mounts and UNC paths do not name their drive
+  and still go by device number, so a second one of those is not enforced.
 
 - **Cross-device rename protection** -- the rename hook checks both the source
   and destination directories against `target_devs`, preventing files from

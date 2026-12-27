@@ -532,7 +532,7 @@ Type=oneshot
 RemainAfterExit=yes
 Environment=PYTHONPATH=${UGOW_LIB}
 ExecStart=${VE}/venv/bin/python ${UGOW_LIB}/ugow_manage.py load
-# Re-register every managed drive, not just C:. Device numbers change across a
+# Re-register every managed drive, not just C:. The maps are lost on every
 # wsl --shutdown, so a drive left out here would come back unenforced while its
 # granted paths keep the widened permissions ugow allow gave them.
 ExecStartPost=${VE}/venv/bin/python ${UGOW_LIB}/ugow_manage.py restore-devices
@@ -548,7 +548,10 @@ EOF
   sudo chmod 600 "$DRIVES_FILE"
 
   sudo systemctl daemon-reload
-  sudo systemctl enable --now ugow-bpf.service
+  # restart, not enable --now: over an earlier install the unit is already
+  # active, and its old programs would stay loaded beside the new CLI.
+  sudo systemctl enable ugow-bpf.service
+  sudo systemctl restart ugow-bpf.service
 
   cat <<'MSG'
 

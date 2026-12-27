@@ -114,7 +114,7 @@ wsl --shutdown
 
 ## Usage
 
-Once booted with the custom kernel, everything is driven through four files
+Once booted with the custom kernel, everything is driven through five files
 under `/sys/kernel/security/ugow/`. All writes require `CAP_SYS_ADMIN`.
 
 | File | Mode | Purpose |
@@ -123,6 +123,7 @@ under `/sys/kernel/security/ugow/`. All writes require `CAP_SYS_ADMIN`.
 | `grant` | `0200` | Write `uid major:minor path` to add a grant |
 | `revoke` | `0200` | Write `uid major:minor path` to remove one |
 | `grants` | `0400` | Read to list all current grants |
+| `features` | `0400` | Read to list what this module supports; `drive-letters` means drives are identified as described below |
 
 Two properties of the format matter:
 
@@ -137,17 +138,26 @@ Two properties of the format matter:
   from `/docker` on D:. Userspace does the mountpoint arithmetic and sends both
   halves.
 
-Assuming `/mnt/c` is device `0:45`:
+A 9p mount of a Windows drive goes by its drive letter instead of its device
+number: `4095:<ASCII code of the lower-case letter>` (C: is `4095:99`), with
+paths relative to the root of the drive. Every mount of a drive gets a new
+device number, and WSL mounts each one twice (again for administrator
+terminals), so this is what makes enforcement and grants cover all of them. The
+letter counts for the distro that registered it and its containers, not for
+other distros. virtiofs mounts and UNC paths do not name their drive; they go
+by device number, and a second one of those is not enforced.
+
+C: is device `4095:99`:
 
 ```bash
 # Enforce the device backing /mnt/c
-echo "+0:45" | sudo tee /sys/kernel/security/ugow/devices
+echo "+4095:99" | sudo tee /sys/kernel/security/ugow/devices
 
 # Grant UID 9500 write access to /mnt/c/data
-echo "9500 0:45 /data" | sudo tee /sys/kernel/security/ugow/grant
+echo "9500 4095:99 /data" | sudo tee /sys/kernel/security/ugow/grant
 
 # Revoke it
-echo "9500 0:45 /data" | sudo tee /sys/kernel/security/ugow/revoke
+echo "9500 4095:99 /data" | sudo tee /sys/kernel/security/ugow/revoke
 
 # List all grants and enforced devices
 cat /sys/kernel/security/ugow/grants

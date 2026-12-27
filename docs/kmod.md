@@ -118,7 +118,7 @@ wsl --shutdown
 
 ## securityfs Interface
 
-Once booted with the custom kernel, everything is driven through four files under `/sys/kernel/security/ugow/`. All writes require `CAP_SYS_ADMIN`.
+Once booted with the custom kernel, everything is driven through five files under `/sys/kernel/security/ugow/`. All writes require `CAP_SYS_ADMIN`.
 
 | File | Mode | Purpose |
 |------|------|---------|
@@ -126,23 +126,28 @@ Once booted with the custom kernel, everything is driven through four files unde
 | `grant` | `0200` | Write `uid major:minor path` to add a grant |
 | `revoke` | `0200` | Write `uid major:minor path` to remove one |
 | `grants` | `0400` | Read to list all current grants as `uid<TAB>major:minor<TAB>path` |
+| `features` | `0400` | Read to list what this module supports; `drive-letters` means drives are identified as described below |
 
 Two properties of the format matter:
 
 - **Enforcement is opt-in per device.** Nothing is gated until a device is registered via `devices`, so enabling the LSM cannot by itself make a filesystem read-only. This mirrors the BPF backend's `target_devs` map and avoids guessing at filesystem type names, which have changed across WSL releases (`9p`, `drvfs`, `virtiofs`).
 - **Paths are superblock-relative, not absolute.** The kernel derives a dentry's path with `dentry_path_raw()`, which stops at the filesystem root -- so the file a user calls `/mnt/c/docker/f` is `/docker/f` here. Pairing the relative path with the superblock's device keeps grants unambiguous when several drives are mounted, since `/docker` on C: and `/docker` on D: differ in device. Userspace does the mountpoint arithmetic and sends both halves.
 
-Assuming `/mnt/c` is device `0:45`:
+A 9p mount of a Windows drive goes by its drive letter instead of its device number: the device is `4095:<ASCII code of the lower-case letter>` (C: is `4095:99`) and paths are relative to the root of the drive. A drive can be mounted more than once, each time with a new device number -- WSL does so for administrator terminals -- and this makes enforcement and grants cover every mount of it, including a mount of just one folder. The letter counts for the distro that registered it (by PID namespace) and its containers, not for other distros. virtiofs mounts and UNC paths do not name their drive, so they still go by device number and a second one of those is not enforced.
+
+A kernel built with an older UGOW module has no `features` file. The CLI then falls back to device numbers and warns on `ugow sync`; rebuild the kernel to cover second mounts.
+
+C: is device `4095:99`:
 
 ```bash
 # Enforce the device backing /mnt/c
-echo "+0:45" | sudo tee /sys/kernel/security/ugow/devices
+echo "+4095:99" | sudo tee /sys/kernel/security/ugow/devices
 
 # Grant UID 9500 write access to /mnt/c/data
-echo "9500 0:45 /data" | sudo tee /sys/kernel/security/ugow/grant
+echo "9500 4095:99 /data" | sudo tee /sys/kernel/security/ugow/grant
 
 # Revoke it
-echo "9500 0:45 /data" | sudo tee /sys/kernel/security/ugow/revoke
+echo "9500 4095:99 /data" | sudo tee /sys/kernel/security/ugow/revoke
 
 # List all grants and enforced devices
 cat /sys/kernel/security/ugow/grants
