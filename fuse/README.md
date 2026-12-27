@@ -18,19 +18,17 @@ backend to deploy, works on any stock WSL2 kernel.
                      └────────────────────────────────┘
                                  ^
                      ┌───────────┴───────────┐
-                     │   /mnt/.<letter>-      │
-                     │     backing            │
-                     │   (raw DrvFs,          │
-                     │    umask=077,          │
+                     │   /mnt/.ugow/<letter>  │
+                     │   (raw DrvFs in a      │
+                     │    root-only directory,│
                      │    nosuid, nodev)      │
                      └───────────────────────┘
 ```
 
 Each Windows drive gets its own isolated FUSE instance managed by a systemd
 template unit (`wsl-fuse-shim@<letter>.service`). The raw DrvFs is remounted
-under a hidden backing directory (`/mnt/.<letter>-backing`) with
-`metadata,umask=077,nosuid,nodev` and the FUSE shim presents the user-visible
-mount at `/mnt/<letter>`.
+at `/mnt/.ugow/<letter>` with `metadata,nosuid,nodev`, inside a root-only
+directory, and the FUSE shim presents the user-visible mount at `/mnt/<letter>`.
 
 Write-class VFS operations -- `access` (for `W_OK`), `open`, `create`,
 `truncate`, `mkdir`, `unlink`, `rmdir`, `rename`, `symlink`, `link`, `chmod`,
@@ -43,6 +41,17 @@ on the drive. `chmod` also masks off the `setuid` and `setgid` bits. `link`
 requires the W-bit on the source file as well as the destination parent, so a
 second name never confers rights the first one lacked. `chown` remains
 root-only, tested against the real caller UID rather than the root-remapped one.
+
+Mode bits never grant or revoke write access -- the W-bit comes only from
+`ugow allow` and `ugow deny`. A granted user's `chmod +w` or `chmod -w` changes
+the mode stored on the drive, but not who can write: the shim reports each
+caller's W-bit in place of the stored write bits, and the kernel's permission
+check uses that reported mode.
+
+Files, directories and symlinks created through the shim belong to the user who
+created them -- their real UID and GID, not the root-remapped one -- rather than
+to root, which the shim runs as. The backing mount keeps ownership only because
+it is mounted with `metadata`.
 
 ---
 

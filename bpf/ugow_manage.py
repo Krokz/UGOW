@@ -23,7 +23,16 @@ for _p in [os.path.join(os.path.dirname(__file__), ".."), "/opt/ugow/lib"]:
     if os.path.isfile(os.path.join(_p, "permstore.py")):
         sys.path.insert(0, _p)
         break
-from permstore import PermStore, DEFAULT_DB_PATH, kernel_dev  # noqa: E402
+from permstore import (  # noqa: E402
+    DEFAULT_DB_PATH,
+    DRIVES_FILE,
+    PermStore,
+    is_mounted_drive,
+    kernel_dev,
+    on_root_fs,
+    read_drives,
+    write_drives,
+)
 
 log = logging.getLogger("ugow-bpf")
 
@@ -33,27 +42,6 @@ _BPF_SEARCH = [
 ]
 BPF_OBJ = next((p for p in _BPF_SEARCH if os.path.isfile(p)), _BPF_SEARCH[0])
 PIN_PATH = "/sys/fs/bpf/ugow"
-
-# Drive letters under UGOW management. BPF pins live in a tmpfs and device
-# numbers are reassigned on every WSL restart, so the set of enforced drives has
-# to be recorded on disk and replayed at boot.
-DRIVES_FILE = "/var/lib/ugow/drives"
-
-
-def read_drives():
-    try:
-        with open(DRIVES_FILE) as f:
-            return [l.strip() for l in f if l.strip()]
-    except FileNotFoundError:
-        return []
-
-
-def write_drives(letters):
-    os.makedirs(os.path.dirname(DRIVES_FILE), exist_ok=True)
-    with open(DRIVES_FILE, "w") as f:
-        for letter in sorted(set(letters)):
-            f.write(letter + "\n")
-
 
 def _letter_of(mount_path):
     return os.path.basename(os.path.normpath(mount_path)).lower()
@@ -121,6 +109,15 @@ def map_dump(map_path):
     return json.loads(r.stdout)
 
 
+def entry_key(entry):
+    """Return a dumped map entry's key as bytes.
+
+    bpftool prints each byte as a hex string ("0x1f"), not a number.
+    """
+    return bytes(int(b, 16) if isinstance(b, str) else b
+                 for b in entry.get("key", []))
+
+
 # -- High-level commands ---------------------------------------------------
 
 def _ensure_bpffs():
@@ -167,21 +164,16 @@ def cmd_load(args):
 
 
 def cmd_unload(args):
-    """Detach LSM hooks, then unpin BPF programs."""
+    """Unpin the BPF programs, which detaches their LSM hooks.
+
+    `load` pins the link autoattach made for each program. The pin holds the
+    only reference, so removing it detaches and frees the program. Programs are
+    not looked up by name: all WSL distros share one kernel, so another
+    distro's UGOW would match as well.
+    """
     if not os.path.exists(PIN_PATH):
         log.info("Nothing pinned at %s", PIN_PATH)
         return
-
-    r = run(["bpftool", "prog", "list", "-j"], check=False)
-    if r.returncode == 0:
-        progs = json.loads(r.stdout)
-        for p in progs:
-            if p.get("name", "").startswith("ugow_"):
-                prog_id = p["id"]
-                run([
-                    "bpftool", "prog", "detach", "id", str(prog_id), "lsm",
-                ], check=False)
-                log.info("Detached program %s (id=%d)", p["name"], prog_id)
 
     run(["rm", "-rf", PIN_PATH], check=False)
     log.info("BPF programs unpinned from %s", PIN_PATH)
@@ -201,19 +193,28 @@ def _add_device(path):
 def cmd_add_device(args):
     """Register a mount's device as a target for enforcement."""
     path = os.path.abspath(args.mount_path)
+    if not is_mounted_drive(path):
+        log.error("%s is not a mounted drive; enforcing on it would lock "
+                  "non-root users out of the root filesystem", path)
+        sys.exit(1)
     _add_device(path)
-    write_drives(read_drives() + [_letter_of(path)])
+    write_drives((read_drives() or []) + [_letter_of(path)])
 
 
 def cmd_remove_device(args):
     """Remove a mount's device from enforcement."""
     path = os.path.abspath(args.mount_path)
-    _, dev = stat_path(path)
-    map_delete(f"{PIN_PATH}/target_devs", _dev_key_hex(dev))
-    major, minor = dev_major_minor(dev)
-    log.info("Removed target device %d:%d (%s)", major, minor, path)
+    try:
+        _, dev = stat_path(path)
+    except OSError as e:
+        # An unplugged drive must still be removable from the recorded set.
+        log.warning("No device to remove for %s: %s", path, e)
+    else:
+        map_delete(f"{PIN_PATH}/target_devs", _dev_key_hex(dev))
+        major, minor = dev_major_minor(dev)
+        log.info("Removed target device %d:%d (%s)", major, minor, path)
     letter = _letter_of(path)
-    write_drives([l for l in read_drives() if l != letter])
+    write_drives([l for l in read_drives() or [] if l != letter])
 
 
 def cmd_restore_devices(args):
@@ -225,6 +226,13 @@ def cmd_restore_devices(args):
     restored, missing = 0, []
     for letter in letters:
         path = f"/mnt/{letter}"
+        if not is_mounted_drive(path):
+            # Unplugged or not mounted yet. There is nothing to enforce, and
+            # failing here would stop the unit before it syncs the grants of
+            # the drives that are present.
+            log.warning("%s is not mounted; run 'ugow mount %s' once it is",
+                        path, letter)
+            continue
         try:
             _add_device(path)
             restored += 1
@@ -250,6 +258,9 @@ def cmd_grant(args):
 
     store = PermStore(db_path=args.db, mirror_acl=False)
     store.grant(path, uid)
+    old = store.remember_bpf_key(path, uid, ino, dev)
+    if old:
+        map_delete(f"{PIN_PATH}/grants", grant_key_hex(*old, uid))
 
     log.info("Granted: uid=%d path=%s (ino=%d dev=%d)", uid, path, ino, dev)
 
@@ -258,48 +269,76 @@ def cmd_revoke(args):
     """Revoke W-bit for a UID on a path."""
     path = os.path.abspath(args.path)
     uid = args.uid
-    ino, dev = stat_path(path)
-
-    key_hex = grant_key_hex(ino, dev, uid)
-    map_delete(f"{PIN_PATH}/grants", key_hex)
 
     store = PermStore(db_path=args.db, mirror_acl=False)
     store.revoke(path, uid)
 
-    log.info("Revoked: uid=%d path=%s (ino=%d dev=%d)", uid, path, ino, dev)
+    # The path may have been renamed or deleted since the grant, so drop the
+    # recorded key as well as whatever the path leads to now.
+    keys = {store.forget_bpf_key(path, uid)}
+    try:
+        keys.add(stat_path(path))
+    except OSError:
+        pass
+    for key in keys - {None}:
+        map_delete(f"{PIN_PATH}/grants", grant_key_hex(*key, uid))
 
-
-def _flush_grants_map():
-    """Remove all entries from the BPF grants map."""
-    grants_path = f"{PIN_PATH}/grants"
-    entries = map_dump(grants_path)
-    for entry in entries:
-        key_bytes = bytes(entry.get("key", []))
-        if len(key_bytes) >= 16:
-            key_hex = " ".join(f"0x{b:02x}" for b in key_bytes[:16])
-            map_delete(grants_path, key_hex)
+    log.info("Revoked: uid=%d path=%s", uid, path)
 
 
 def cmd_sync(args):
-    """Sync all grants from SQLite into the BPF map (full refresh)."""
-    _flush_grants_map()
-    log.info("Flushed stale entries from BPF grants map")
+    """Make the BPF map match the grants in SQLite.
 
+    Wanted entries go in before stale ones come out, so a sync on a live
+    system never refuses a write that is granted.
+    """
+    grants_path = f"{PIN_PATH}/grants"
     store = PermStore(db_path=args.db, mirror_acl=False)
-    grants = store.list_grants()
 
-    loaded = 0
-    for path, uid in grants:
+    keys = {}
+    for path, uid in store.list_grants():
         try:
-            ino, dev = stat_path(path)
-        except FileNotFoundError:
-            log.warning("Skipping missing path: %s", path)
+            if on_root_fs(path):
+                raise OSError("its drive is not mounted")
+            keys[path, uid] = stat_path(path)
+        except OSError as e:
+            log.warning("Skipping %s: %s", path, e)
             continue
-        key_hex = grant_key_hex(ino, dev, uid)
-        map_update(f"{PIN_PATH}/grants", key_hex)
-        loaded += 1
+        map_update(grants_path, grant_key_hex(*keys[path, uid], uid))
+        try:
+            store.widen_dac(path)
+        except OSError as e:
+            log.warning("Could not relax permissions on %s: %s", path, e)
 
-    log.info("Synced %d grants from %s into BPF map", loaded, args.db)
+    wanted = {grant_key_bytes(ino, dev, uid)
+              for (_, uid), (ino, dev) in keys.items()}
+    stale = {entry_key(entry) for entry in map_dump(grants_path)} - wanted
+    for key in stale:
+        map_delete(grants_path, " ".join(f"0x{b:02x}" for b in key))
+    store.replace_bpf_keys(keys)
+
+    log.info("Removed %d stale entries from BPF grants map", len(stale))
+    log.info("Synced %d grants from %s into BPF map", len(keys), args.db)
+
+
+def cmd_restore_modes(args):
+    """Put back every mode `ugow allow` widened (run when uninstalling)."""
+    store = PermStore(db_path=args.db, mirror_acl=False)
+    failed = 0
+    for path, mode in store.list_dac_modes():
+        try:
+            if on_root_fs(path):
+                raise OSError("its drive is not mounted")
+            os.chmod(path, mode & 0o7777)
+        except OSError as e:
+            log.warning("Could not restore mode %o on %s: %s",
+                        mode & 0o7777, path, e)
+            failed += 1
+            continue
+        store.forget_dac_mode(path)
+        log.info("Restored mode %o on %s", mode & 0o7777, path)
+    if failed:
+        sys.exit(1)
 
 
 def cmd_check(args):
@@ -320,7 +359,7 @@ def cmd_list(args):
         print("No grants in BPF map.")
         return
     for entry in entries:
-        key_bytes = bytes(entry.get("key", []))
+        key_bytes = entry_key(entry)
         if len(key_bytes) >= 16:
             ino, dev, uid = struct.unpack("=QII", key_bytes[:16])
             print(f"  uid={uid}\tino={ino}\tdev={dev}")
@@ -357,6 +396,8 @@ def main():
     p.add_argument("path")
 
     p = sub.add_parser("sync", help="Sync SQLite grants into BPF map")
+    sub.add_parser("restore-modes",
+                   help="Restore permissions widened for grants (uninstall)")
     sub.add_parser("list", help="List BPF map entries")
 
     p = sub.add_parser("check", help="Check if a UID has W-bit on a path")
@@ -380,6 +421,7 @@ def main():
         "grant": cmd_grant,
         "revoke": cmd_revoke,
         "sync": cmd_sync,
+        "restore-modes": cmd_restore_modes,
         "list": cmd_list,
         "check": cmd_check,
     }

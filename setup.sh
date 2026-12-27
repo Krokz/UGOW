@@ -140,6 +140,13 @@ BANNER
     sudo rm -f /etc/systemd/system/wsl-fuse-shim@.service
   fi
 
+  # Put back the permissions BPF mode widened for grants, while the hooks still
+  # apply: once they are gone, a widened mode is open to every user.
+  if [[ -x "$VE/venv/bin/python" && -f "$UGOW_LIB/ugow_manage.py" ]]; then
+    sudo "$VE/venv/bin/python" "$UGOW_LIB/ugow_manage.py" restore-modes \
+      || echo "  Warning: some folders kept the wider permissions listed above." >&2
+  fi
+
   # Stop and disable BPF unit
   if systemctl list-unit-files ugow-bpf.service &>/dev/null; then
     sudo systemctl disable --now ugow-bpf.service 2>/dev/null || true
@@ -153,9 +160,10 @@ BANNER
   sudo systemctl daemon-reload
 
   # Unmount any remaining FUSE backing mounts
-  for backing in /mnt/.*-backing; do
-    [ -d "$backing" ] && sudo umount "$backing" 2>/dev/null || true
-  done
+  # (/mnt/.<letter>-backing is where older versions put them). The glob is
+  # expanded by root because nobody else can list /mnt/.ugow.
+  sudo sh -c 'umount /mnt/.ugow/* /mnt/.?-backing 2>/dev/null
+              rmdir /mnt/.ugow/* /mnt/.ugow /mnt/.?-backing 2>/dev/null' || true
 
   # Remove installed files
   sudo rm -f "$UGOW_BIN"
@@ -307,6 +315,7 @@ if [[ "$MODE" == "fuse" ]]; then
   SHIM_BIN=/usr/local/bin/wsl-fuse-shim
   UNIT_TEMPLATE=/etc/systemd/system/wsl-fuse-shim@.service
   REAL_UID="${SUDO_UID:-$(id -u)}"
+  REAL_GID="${SUDO_GID:-$(id -g)}"
 
   # Ensure system FUSE packages are installed (fusepy needs libfuse2)
   if ! command -v fusermount &>/dev/null; then
@@ -319,8 +328,8 @@ if [[ "$MODE" == "fuse" ]]; then
     fi
   fi
 
-  # Install fusepy into the venv
-  sudo "$VE/venv/bin/pip" install --upgrade --quiet fusepy
+  # Install fusepy into the venv, at the version CI tests against
+  sudo "$VE/venv/bin/pip" install --quiet -r "$SCRIPT_DIR/requirements.txt"
 
   # Install shim + permstore + helper scripts for the FUSE daemon
   if [ -e "$SHIM_BIN" ] && ! grep -q '# Shim: UGOW' "$SHIM_BIN"; then
@@ -359,15 +368,15 @@ TimeoutStopSec=10
 ExecStartPre=-/bin/sh -c 'pkill -9 -f "[w]sl-fuse-shim.*/mnt/%i" 2>/dev/null; true'
 ExecStartPre=-/bin/umount -l /mnt/%i
 ExecStartPre=-/usr/bin/fusermount -uz /mnt/%i
-ExecStartPre=/bin/mkdir -p /mnt/.%i-backing /mnt/%i
-ExecStartPre=${UGOW_LIB}/mount-backing.sh %i
+ExecStartPre=/bin/mkdir -p /mnt/%i
+ExecStartPre=${UGOW_LIB}/mount-backing.sh %i ${REAL_UID} ${REAL_GID}
 Environment=PYTHONPATH=${UGOW_LIB}
-ExecStart=${VE}/venv/bin/python ${SHIM_BIN} --launcher-uid ${REAL_UID} /mnt/.%i-backing /mnt/%i
+ExecStart=${VE}/venv/bin/python ${SHIM_BIN} --launcher-uid ${REAL_UID} /mnt/.ugow/%i /mnt/%i
 # The shim is only usable once libfuse has finished mounting. Type=simple would
 # report the unit started at fork, letting units ordered after it race an
 # unmounted /mnt/%i; blocking here keeps that ordering honest.
 ExecStartPost=${UGOW_LIB}/wait-mount.sh %i
-ExecStopPost=-/bin/sh -c 'fusermount -uz /mnt/%i 2>/dev/null; umount -l /mnt/%i 2>/dev/null; umount /mnt/.%i-backing 2>/dev/null; true'
+ExecStopPost=-/bin/sh -c 'fusermount -uz /mnt/%i 2>/dev/null; umount -l /mnt/%i 2>/dev/null; umount /mnt/.ugow/%i 2>/dev/null; true'
 Restart=on-failure
 RestartSec=5
 
@@ -392,7 +401,7 @@ EOF
   FUSE mode installed successfully.
 
   Architecture (per drive):
-    Raw DrvFs  -> /mnt/.<letter>-backing  (root-only: umask=077,nosuid,nodev)
+    Raw DrvFs  -> /mnt/.ugow/<letter>     (root-only directory; nosuid,nodev)
     FUSE shim  -> /mnt/<letter>           (transparent to all users)
 
   Drive C: is active by default. Add more with:

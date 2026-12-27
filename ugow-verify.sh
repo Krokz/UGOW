@@ -74,7 +74,7 @@ for cmd in python3 setpriv findmnt "$UGOW"; do
 done
 
 MNT=/mnt/$DRIVE
-BACKING=/mnt/.$DRIVE-backing
+BACKING=/mnt/.ugow/$DRIVE
 
 if [[ -z $TEST_UID ]]; then
   for ((u = 61000; u < 62000; u++)); do
@@ -84,6 +84,11 @@ fi
 [[ $TEST_UID =~ ^[1-9][0-9]*$ ]] || die "--uid must be a non-zero number"
 
 # ── Backend detection ─────────────────────────────────────────────────────
+
+# WSL's systemd does not mount securityfs, which holds the active LSM list and
+# the kmod's control files.
+mountpoint -q /sys/kernel/security \
+  || mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 
 MODE=
 BACKENDS=()
@@ -118,6 +123,7 @@ import errno, os, sys
 op, *a = sys.argv[1:]
 ops = {
     "stat":      lambda: os.stat(a[0]),
+    "list":      lambda: os.listdir(a[0]),
     "read":      lambda: os.close(os.open(a[0], os.O_RDONLY)),
     "write":     lambda: os.close(os.open(a[0], os.O_WRONLY | os.O_APPEND)),
     "create":    lambda: os.close(os.open(a[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)),
@@ -133,6 +139,9 @@ ops = {
     "utime-set": lambda: os.utime(a[0], (1_000_000_000, 1_000_000_000)),
     "utime-now": lambda: os.utime(a[0], None),
     "setxattr":  lambda: os.setxattr(a[0], "user.ugow_verify", b"1"),
+    # rwx for user, group and other: a minimal ACL, equivalent to mode 0777.
+    "setacl":    lambda: os.setxattr(a[0], "system.posix_acl_access", bytes.fromhex(
+        "02000000" "01000700ffffffff" "04000700ffffffff" "20000700ffffffff")),
 }
 try:
     ops[op]()
@@ -280,12 +289,17 @@ check_backend() {
     else
       fail "backing mount options lack nosuid/nodev: $opts"
     fi
+    # Everything written there skips the shim, so only root may reach it.
+    expect EACCES "the backing mount is closed to other users" stat "$BACKING"
+    expect OK "$MNT itself is open to other users" list "$MNT"
     ;;
   bpf)
     if [[ ,$lsm, == *,bpf,* ]]; then pass "bpf is an active LSM"; else fail "bpf is not in the active LSM list; hooks load but never run"; fi
     local loaded expected
-    loaded=$(bpftool prog show -j 2>/dev/null \
-      | python3 -c 'import json,sys; print(sum(p.get("name","").startswith("ugow_") for p in json.load(sys.stdin)))')
+    # Count this distro's pins, not the programs in the kernel: all WSL distros
+    # share one, so another distro's UGOW would be counted too. A pin exists
+    # only while its program is loaded and attached.
+    loaded=$(find /sys/fs/bpf/ugow -name 'ugow_*' | wc -l)
     if [[ -f $SCRIPT_DIR/bpf/ugow.bpf.c ]]; then
       expected=$(grep -c 'SEC("lsm/' "$SCRIPT_DIR/bpf/ugow.bpf.c")
       if [[ $loaded == "$expected" ]]; then pass "all $loaded BPF programs are loaded"; else fail "$loaded of $expected BPF programs are loaded"; fi
@@ -337,7 +351,7 @@ run_all() {
     "$W/f-mv3" "$L/f-out" "$W/f-mv5" "$W/f-leave" \
     "$W/f-chmod" "$L/f-chmod" "$W/f-utime" "$L/f-utime" \
     "$W/f-touch" "$L/f-touch" "$W/f-xattr" "$L/f-xattr" \
-    "$W/f-link" "$L/f-victim"
+    "$W/f-acl" "$L/f-acl" "$W/f-link" "$L/f-victim"
   grant "$W"
 
   section "Enforcement (uid $TEST_UID, grant on granted/ only)"
@@ -363,6 +377,7 @@ run_all() {
                                     utime-set "$W/f-utime"          -- "$L/f-utime"
   gated "touch timestamps to now"   utime-now "$W/f-touch"          -- "$L/f-touch"
   gated "set an xattr"              setxattr  "$W/f-xattr"          -- "$L/f-xattr"
+  gated "set a POSIX ACL"           setacl    "$W/f-acl"            -- "$L/f-acl"
   gated "hard link: an ungranted file cannot gain a name in a granted directory" \
                                     link      "$W/f-link" "$W/f-link2" -- "$L/f-victim" "$W/f-stolen"
   expect OK "a grant covers descendants" create "$W/sub/deeper/new"
@@ -386,6 +401,17 @@ run_all() {
   section "Revocation"
   revoke "$W"
   expect EACCES "revoking the grant takes effect" write "$W/f-write"
+
+  # BPF grants follow the inode and kmod grants the path, so check both where
+  # the folder went and what took its place.
+  local M=$DIR/moved
+  mkdirs "$M"
+  grant "$M"
+  mv "$(raw "$M")" "$(raw "$M-away")"
+  revoke "$M"
+  mkdirs "$M"
+  expect EACCES "revoking after a rename: no access under the new name" create "$M-away/f"
+  expect EACCES "revoking after a rename: no access to a new folder under the old name" create "$M/f"
 }
 
 mode_specific() {

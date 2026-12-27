@@ -14,6 +14,18 @@ Thanks for your interest in contributing! Here's how to get started.
    ```bash
    pytest
    ```
+   `tests/test_fuse_mount.py` mounts the real shim as root, so it runs only on
+   Linux with `/dev/fuse` and passwordless `sudo`, and is skipped otherwise
+   (`pytest -rs` shows why). CI sets `UGOW_FUSE_TESTS=require`, which turns
+   that skip into a failure.
+4. If you changed the docs, build the site the way CI does:
+   ```bash
+   pip install -r requirements-docs.txt
+   mkdocs build --strict
+   ```
+
+Dependencies are pinned exactly; Dependabot opens weekly PRs against `dev` to
+update them.
 
 ## Testing on WSL2
 
@@ -54,4 +66,4 @@ Open an issue with:
 
 ## Scope
 
-The FUSE and BPF backends are the primary focus. The kmod backend is experimental: CI compiles it against WSL's 6.6 and 6.18 kernels, but it has never been booted and is not integrated into the installer, so contributions there are welcome but may take longer to review.
+The FUSE and BPF backends are the primary focus. The kmod backend is experimental: CI compiles it against WSL's 6.6 and 6.18 kernels, but it has never been run on WSL2 itself and is not integrated into the installer, so contributions there are welcome but may take longer to review.

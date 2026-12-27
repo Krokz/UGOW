@@ -9,7 +9,7 @@ Usage:
     ugow status <path>           Show who can write to a path
     ugow list                    List all grants
     ugow sync                    Sync SQLite grants into kernel backends
-    ugow acl-cleanup             Drop mirrored Windows users with no grants
+    ugow acl-cleanup [--dry-run] Drop mirrored Windows users with no grants
     ugow mount <drive>           Enable UGOW on a Windows drive
     ugow unmount <drive>         Disable UGOW on a Windows drive
     ugow drives                  List active UGOW-managed drives
@@ -32,11 +32,16 @@ from permstore import (  # noqa: E402
     DEFAULT_DB_PATH,
     PermStore,
     _path_ancestors,
+    is_mounted_drive,
     kernel_dev,
+    on_root_fs,
+    read_drives,
+    write_drives,
 )
 
 BPF_PIN = "/sys/fs/bpf/ugow"
-KMOD_SECURITYFS = "/sys/kernel/security/ugow"
+SECURITYFS = "/sys/kernel/security"
+KMOD_SECURITYFS = f"{SECURITYFS}/ugow"
 UGOW_MANAGE = "/opt/ugow/lib/ugow_manage.py"
 UGOW_PYTHON = "/opt/ugow/venv/bin/python"
 
@@ -47,6 +52,14 @@ UGOW_PYTHON = "/opt/ugow/venv/bin/python"
 
 def _bpf_active():
     return os.path.exists(f"{BPF_PIN}/grants")
+
+
+def _ensure_securityfs():
+    """Mount securityfs if nothing has. WSL's systemd does not, and the kmod's
+    control files are only visible through it."""
+    if os.path.isdir(SECURITYFS) and not os.path.ismount(SECURITYFS):
+        subprocess.run(["mount", "-t", "securityfs", "securityfs", SECURITYFS],
+                       capture_output=True)
 
 
 def _kmod_active():
@@ -120,21 +133,27 @@ def _run(cmd):
         )
 
 
-def _bpf_key_hex(uid, path):
-    """Encode the (ino, dev, uid) grant key, or None if the path is missing."""
-    try:
-        st = os.stat(path)
-    except OSError as e:
-        return None, str(e)
-    raw = struct.pack("=QII", st.st_ino, kernel_dev(st.st_dev), uid)
-    return " ".join(f"0x{b:02x}" for b in raw), None
+def _bpf_key(path):
+    """Return the (inode, kernel dev_t) that identifies *path* to the BPF map."""
+    st = os.stat(path)
+    return st.st_ino, kernel_dev(st.st_dev)
+
+
+def _bpf_key_hex(uid, ino, dev):
+    """Encode the (ino, dev, uid) grant key for bpftool."""
+    raw = struct.pack("=QII", ino, dev, uid)
+    return " ".join(f"0x{b:02x}" for b in raw)
 
 
 def _bpf_grant(uid, path):
     """Add a BPF map entry. Returns None on success or an error string."""
-    key_hex, err = _bpf_key_hex(uid, path)
-    if key_hex is None:
-        return (f"BPF grants are keyed by inode, so the path must exist: {err}")
+    try:
+        if on_root_fs(path):
+            return (f"{path} is on the root filesystem, not a mounted drive, "
+                    f"so no grant on it would ever apply")
+        key_hex = _bpf_key_hex(uid, *_bpf_key(path))
+    except OSError as e:
+        return f"BPF grants are keyed by inode, so the path must exist: {e}"
     result = _run(
         ["bpftool", "map", "update", "pinned", f"{BPF_PIN}/grants",
          "key", "hex"] + key_hex.split() + ["value", "hex", "0x01"]
@@ -145,14 +164,23 @@ def _bpf_grant(uid, path):
 
 
 def _bpf_revoke(uid, path):
-    """Delete a BPF map entry. Returns None on success or an error string."""
-    key_hex, err = _bpf_key_hex(uid, path)
-    if key_hex is None:
-        # Nothing to remove: an entry can only exist for a path that resolved.
+    """Delete the BPF map entry for what *path* leads to now.
+
+    Returns None on success or an error string. A path that has since been
+    renamed or deleted is covered by the key recorded when it was granted.
+    """
+    try:
+        key = _bpf_key(path)
+    except OSError:
         return None
+    return _bpf_delete(uid, *key)
+
+
+def _bpf_delete(uid, ino, dev):
+    """Delete one BPF map entry. Returns None on success or an error string."""
     result = _run(
         ["bpftool", "map", "delete", "pinned", f"{BPF_PIN}/grants",
-         "key", "hex"] + key_hex.split()
+         "key", "hex"] + _bpf_key_hex(uid, ino, dev).split()
     )
     if result.returncode != 0:
         stderr = result.stderr.strip()
@@ -160,6 +188,26 @@ def _bpf_revoke(uid, path):
             return None
         return f"BPF revoke failed: {stderr}"
     return None
+
+
+# ---------------------------------------------------------------------------
+# Path resolution
+# ---------------------------------------------------------------------------
+
+def resolve_path(raw):
+    """Return the canonical path a grant for *raw* is stored under.
+
+    Symlinks are resolved because enforcement never sees them: the kernel
+    follows a link before the FUSE shim or an LSM hook is called, so a grant
+    stored under the link's own path would never match. realpath is non-strict,
+    so missing trailing components are kept as typed -- a grant may name a path
+    that does not exist yet.
+    """
+    path = os.path.realpath(raw)
+    typed = os.path.abspath(raw)
+    if path != typed:
+        print(f"  note: {typed} resolves to {path}; using that")
+    return path
 
 
 # ---------------------------------------------------------------------------
@@ -178,15 +226,24 @@ def _mount_point(path):
         path = parent
 
 
-def _kmod_key(path):
+def _kmod_key(path, must_exist=True):
     """Return (dev, superblock-relative path) for *path*.
+
+    With must_exist=False the device comes from the nearest existing ancestor,
+    so a grant can still be named after its directory was renamed or deleted.
 
     The kmod derives a dentry's path with dentry_path_raw(), which stops at the
     filesystem root -- so /mnt/c/docker is /docker there. Grants must be
     expressed the same way, paired with the device so identical relative paths
     on different drives stay distinct.
     """
-    st = os.stat(path)
+    # The kmod renders the dentry the kernel resolved, so the path it is sent
+    # must be resolved too -- including grants stored before paths were.
+    path = os.path.realpath(path)
+    present = path
+    while not must_exist and not os.path.lexists(present):
+        present = os.path.dirname(present)
+    st = os.stat(present)
     dev = f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}"
     mount = _mount_point(path)
     rel = path if mount == "/" else path[len(mount):]
@@ -213,23 +270,72 @@ def _kmod_register_device(path):
     """Register the device backing *path* for enforcement."""
     try:
         dev, _ = _kmod_key(path)
+        if on_root_fs(path):
+            return (f"{path} is on the root filesystem, not a mounted drive; "
+                    f"enforcing there would lock out every non-root user")
     except OSError as e:
         return f"kmod device registration failed: {e}"
     return _kmod_securityfs_write("devices", f"+{dev}")
 
 
-def _kmod_write(action, uid, path):
+def _kmod_devices():
+    """Return the set of enforced devices, as "major:minor" strings."""
+    try:
+        with open(f"{KMOD_SECURITYFS}/devices") as f:
+            return set(f.read().split())
+    except OSError:
+        return set()
+
+
+def _kmod_grants():
+    """Return the grants the kmod holds, as (uid, "major:minor", path)."""
+    with open(f"{KMOD_SECURITYFS}/grants") as f:
+        rows = [line.rstrip("\n").split("\t", 2) for line in f]
+    return {(int(uid), dev, rel) for uid, dev, rel in rows}
+
+
+def _kmod_write(action, uid, path, register=True):
     """Push a grant/revoke to the kmod. Returns an error string or None."""
     try:
-        dev, rel = _kmod_key(path)
+        dev, rel = _kmod_key(path, must_exist=action == "grant")
     except OSError as e:
         return f"kmod {action} needs the path to exist to resolve its device: {e}"
+    if action == "revoke":
+        # The kmod refuses to revoke a grant it does not hold, which is the
+        # state a revoke is after.
+        try:
+            if (uid, dev, rel) not in _kmod_grants():
+                return None
+        except OSError as e:
+            return f"kmod revoke failed: {e}"
     # A grant is meaningless unless the device is enforced.
-    if action == "grant":
+    elif register:
         err = _kmod_register_device(path)
         if err:
             return err
     return _kmod_securityfs_write(action, f"{uid} {dev} {rel}")
+
+
+def _drive_letter(path):
+    """Return the drive letter *path* is on (/mnt/<letter>/...), or None."""
+    parts = os.path.realpath(path).split("/")
+    if len(parts) > 2 and parts[1] == "mnt":
+        letter = parts[2]
+        if len(letter) == 1 and letter.isalpha():
+            return letter
+    return None
+
+
+def _kmod_drives(store):
+    """Drive letters the kmod should enforce, recorded or implied by grants.
+
+    Nothing is recorded on an install that predates `ugow mount` support for
+    the kmod; there, every drive that holds a grant is enforced.
+    """
+    drives = read_drives()
+    if drives is not None:
+        return set(drives)
+    return {_drive_letter(path) for path, _ in store.list_grants()} - {None}
 
 
 # ---------------------------------------------------------------------------
@@ -245,11 +351,7 @@ def _relax_dac_for_bpf(store, path):
     a widened mode left behind after the hooks detach would be an open door.
     """
     try:
-        st = os.stat(path)
-        if st.st_mode & 0o222 == 0o222:
-            return
-        store.remember_dac_mode(path, st.st_mode)
-        os.chmod(path, st.st_mode | 0o222)
+        store.widen_dac(path)
     except OSError as e:
         print(f"  warning: could not relax DAC permissions on {path}: {e}",
               file=sys.stderr)
@@ -276,7 +378,7 @@ def _restore_dac_after_bpf(store, path):
 def cmd_allow(args):
     require_root("allow")
     uid, username = resolve_user(args.user)
-    path = os.path.abspath(args.path)
+    path = resolve_path(args.path)
 
     store = PermStore(db_path=args.db, mirror_acl=args.mirror_acl)
 
@@ -301,7 +403,19 @@ def cmd_allow(args):
 
     store.grant(path, uid)
     if _bpf_active():
+        # If the path was re-created since an earlier grant, this one has a
+        # new key and the old entry would otherwise stay in the map for good.
+        old = store.remember_bpf_key(path, uid, *_bpf_key(path))
+        if old:
+            err = _bpf_delete(uid, *old)
+            if err:
+                print(f"  warning: {err}", file=sys.stderr)
         _relax_dac_for_bpf(store, path)
+    if _kmod_active():
+        # The grant registered the drive's device, so record the drive too.
+        letter = _drive_letter(path)
+        if letter:
+            write_drives(_kmod_drives(store) | {letter})
 
     backends = _active_backends()
     print(f"Allowed: {username} (uid={uid}) can write to {path}")
@@ -313,19 +427,30 @@ def cmd_allow(args):
 def cmd_deny(args):
     require_root("deny")
     uid, username = resolve_user(args.user)
-    path = os.path.abspath(args.path)
+    path = resolve_path(args.path)
 
     store = PermStore(db_path=args.db, mirror_acl=args.mirror_acl)
 
     # Revoke is the reverse: drop the authoritative record first so a partial
     # failure errs toward denying rather than keeping a stale permission.
     store.revoke(path, uid)
+    # Grants made before paths were resolved are stored as typed.
+    typed = os.path.abspath(args.path)
+    if typed != path:
+        store.revoke(typed, uid)
 
     errors = []
     if _bpf_active():
+        # What the path leads to now, and what it led to when it was granted:
+        # they differ once the directory has been renamed or re-created.
         err = _bpf_revoke(uid, path)
         if err:
             errors.append(err)
+        for stored in {path, typed}:
+            key = store.forget_bpf_key(stored, uid)
+            err = _bpf_delete(uid, *key) if key else None
+            if err:
+                errors.append(err)
         _restore_dac_after_bpf(store, path)
     if _kmod_active():
         err = _kmod_write("revoke", uid, path)
@@ -348,7 +473,7 @@ def cmd_deny(args):
 
 def cmd_check(args):
     require_root("check")
-    path = os.path.abspath(args.path)
+    path = resolve_path(args.path)
 
     if hasattr(args, "user") and args.user:
         uid, username = resolve_user(args.user)
@@ -368,7 +493,7 @@ def cmd_check(args):
 
 def cmd_status(args):
     require_root("status")
-    path = os.path.abspath(args.path)
+    path = resolve_path(args.path)
     ancestors = set(_path_ancestors(path))
 
     store = PermStore(db_path=args.db, mirror_acl=False)
@@ -394,6 +519,7 @@ def cmd_status(args):
 
 def cmd_sync(args):
     require_root("sync")
+    _ensure_securityfs()
     store = PermStore(db_path=args.db, mirror_acl=False)
     grants = store.list_grants()
 
@@ -427,20 +553,38 @@ def cmd_sync(args):
             failed = True
 
     if has_kmod:
+        drives = _kmod_drives(store)
+        for letter in sorted(drives):
+            mount_path = f"/mnt/{letter}"
+            if not is_mounted_drive(mount_path):
+                print(f"  {mount_path} is not mounted; run "
+                      f"'ugow mount {letter}' once it is", file=sys.stderr)
+                continue
+            err = _kmod_register_device(mount_path)
+            if err:
+                print(f"  {err}", file=sys.stderr)
+                failed = True
+
         skipped = 0
         for path, uid in grants:
-            err = _kmod_write("grant", uid, path)
-            if err is None:
-                synced["kmod"] += 1
-            elif not os.path.exists(path):
+            if not os.path.exists(path) or on_root_fs(path):
                 # Nothing to resolve a device from; the SQLite grant stands and
                 # will apply once the path exists and sync runs again.
                 skipped += 1
+                continue
+            # A drive missing from the recorded set was unmounted from UGOW:
+            # load its grants, but do not start enforcing on it again.
+            letter = _drive_letter(path)
+            register = letter is None or letter in drives
+            err = _kmod_write("grant", uid, path, register=register)
+            if err is None:
+                synced["kmod"] += 1
             else:
                 print(f"  {err}", file=sys.stderr)
                 failed = True
         print(f"  kmod: synced {synced['kmod']} grants"
-              + (f" ({skipped} skipped -- path missing)" if skipped else ""))
+              + (f" ({skipped} skipped -- path missing or drive not mounted)"
+                 if skipped else ""))
 
     if failed:
         print(f"\nSync finished with errors. Active backends: {', '.join(backends)}")
@@ -451,8 +595,17 @@ def cmd_sync(args):
 def cmd_acl_cleanup(args):
     require_root("acl-cleanup")
     store = PermStore(db_path=args.db, mirror_acl=False)
-    store.cleanup_acl()
-    print("ACL cleanup complete.")
+    removed, failed = store.cleanup_acl(dry_run=args.dry_run)
+
+    verb = "Would remove" if args.dry_run else "Removed"
+    for name in removed:
+        print(f"  {verb}: {name}")
+    for name in failed:
+        print(f"  Failed to remove: {name}", file=sys.stderr)
+    if not removed and not failed:
+        print("No mirrored wsl_* accounts without grants.")
+    if failed:
+        sys.exit(1)
 
 
 def cmd_list(args):
@@ -474,7 +627,7 @@ def cmd_list(args):
 
 
 # ---------------------------------------------------------------------------
-# Drive management (adapts to FUSE or BPF backend)
+# Drive management (adapts to the active backend)
 # ---------------------------------------------------------------------------
 
 UNIT_TEMPLATE = "wsl-fuse-shim@{}.service"
@@ -486,11 +639,13 @@ def _fuse_installed():
 
 
 def _detect_mode():
-    """Return 'fuse', 'bpf', or None."""
+    """Return 'fuse', 'bpf', 'kmod', or None."""
     if _fuse_installed():
         return "fuse"
     if _bpf_active():
         return "bpf"
+    if _kmod_active():
+        return "kmod"
     return None
 
 
@@ -529,18 +684,52 @@ def cmd_mount(args):
         else:
             sys.exit(result.returncode)
 
+    elif not is_mounted_drive(f"/mnt/{letter}"):
+        # Its mount point would be a plain directory on the root filesystem,
+        # and enforcing on that device locks non-root users out of the distro.
+        print(f"Error: no drive is mounted at /mnt/{letter}. Mount it first:\n"
+              f"  sudo mkdir -p /mnt/{letter} && sudo mount -t drvfs "
+              f"{letter.upper()}: /mnt/{letter} -o metadata",
+              file=sys.stderr)
+        sys.exit(1)
+
+    elif mode == "kmod":
+        mount_path = f"/mnt/{letter}"
+        err = _kmod_register_device(mount_path)
+        if err:
+            print(f"Error: {err}", file=sys.stderr)
+            sys.exit(1)
+        store = PermStore(db_path=args.db, mirror_acl=False)
+        write_drives(_kmod_drives(store) | {letter})
+        # Grants are filed under the device number, which a remount changes.
+        for path, uid in store.list_grants():
+            if _drive_letter(path) == letter and os.path.exists(path):
+                err = _kmod_write("grant", uid, path)
+                if err:
+                    print(f"Error: drive {letter.upper()}: is enforced, but "
+                          f"a grant on it failed: {err}", file=sys.stderr)
+                    sys.exit(1)
+        print(f"\nDrive {letter.upper()}: is now enforced by the UGOW kmod at {mount_path}")
+
     elif mode == "bpf":
         mount_path = f"/mnt/{letter}"
-        if not os.path.isdir(mount_path):
-            print(f"Error: {mount_path} does not exist or is not mounted.",
-                  file=sys.stderr)
-            sys.exit(1)
         result = _run([UGOW_PYTHON, UGOW_MANAGE, "add-device", mount_path])
-        if result.returncode == 0:
-            print(f"\nDrive {letter.upper()}: is now enforced by UGOW BPF at {mount_path}")
-        else:
+        if result.returncode != 0:
             print(f"Error: {result.stderr.strip()}", file=sys.stderr)
             sys.exit(result.returncode)
+
+        # BPF grants are keyed by inode, and a Windows drive's inode numbers
+        # can change across a remount, so reload the map from SQLite now that
+        # the drive is enforced -- stale keys would match nothing and deny.
+        result = _run([UGOW_PYTHON, UGOW_MANAGE, "--db", args.db, "sync"])
+        if result.returncode != 0:
+            err = (result.stderr or result.stdout or "").strip()
+            print(f"Error: drive {letter.upper()}: is enforced, but reloading "
+                  f"its grants failed: {err}\n"
+                  f"  Grants on it may be refused until 'sudo ugow sync' succeeds.",
+                  file=sys.stderr)
+            sys.exit(result.returncode)
+        print(f"\nDrive {letter.upper()}: is now enforced by UGOW BPF at {mount_path}")
 
 
 def cmd_unmount(args):
@@ -555,7 +744,7 @@ def cmd_unmount(args):
         )
         if result.returncode == 0:
             subprocess.run(
-                ["umount", f"/mnt/.{letter}-backing"],
+                ["umount", f"/mnt/.ugow/{letter}"],
                 capture_output=True,
             )
             subprocess.run(
@@ -576,6 +765,20 @@ def cmd_unmount(args):
         else:
             print(f"Error: {result.stderr.strip()}", file=sys.stderr)
             sys.exit(result.returncode)
+
+    elif mode == "kmod":
+        try:
+            dev, _ = _kmod_key(f"/mnt/{letter}")
+        except OSError:
+            dev = None   # unplugged; still drop it from the recorded set
+        if dev in _kmod_devices():
+            err = _kmod_securityfs_write("devices", f"-{dev}")
+            if err:
+                print(f"Error: {err}", file=sys.stderr)
+                sys.exit(1)
+        store = PermStore(db_path=args.db, mirror_acl=False)
+        write_drives(_kmod_drives(store) - {letter})
+        print(f"\nDrive {letter.upper()}: is no longer enforced by the UGOW kmod")
 
 
 def cmd_drives(args):
@@ -603,10 +806,11 @@ def cmd_drives(args):
             active, sub = parts[2], parts[3]
             letter = unit.split("@")[1].split(".")[0]
             status = f"{active} ({sub})"
-            print(f"{letter.upper()}:      /mnt/{letter:<12} /mnt/.{letter}-backing       {status}")
+            print(f"{letter.upper()}:      /mnt/{letter:<12} /mnt/.ugow/{letter:<12} {status}")
 
-    elif mode == "bpf":
+    else:
         enforced = []
+        kmod_devs = _kmod_devices() if mode == "kmod" else set()
         for letter in "abcdefghijklmnopqrstuvwxyz":
             mount_path = f"/mnt/{letter}"
             if not os.path.isdir(mount_path):
@@ -614,6 +818,10 @@ def cmd_drives(args):
             try:
                 st = os.stat(mount_path)
             except OSError:
+                continue
+            if mode == "kmod":
+                if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in kmod_devs:
+                    enforced.append(letter)
                 continue
             dev_key = struct.pack("=I", kernel_dev(st.st_dev))
             key_hex = " ".join(f"0x{b:02x}" for b in dev_key)
@@ -625,13 +833,13 @@ def cmd_drives(args):
                 enforced.append(letter)
 
         if not enforced:
-            print("No UGOW-managed drives (BPF mode).")
+            print(f"No UGOW-managed drives ({mode.upper()} mode).")
             return
 
         print(f"{'Drive':<8} {'Mount':<16} {'Mode'}")
         print(f"{'─' * 7} {'─' * 15} {'─' * 10}")
         for letter in enforced:
-            print(f"{letter.upper()}:      /mnt/{letter:<12} BPF")
+            print(f"{letter.upper()}:      /mnt/{letter:<12} {mode.upper()}")
 
 
 # ---------------------------------------------------------------------------
@@ -676,8 +884,10 @@ def main():
 
     sub.add_parser("list", help="List all grants")
     sub.add_parser("sync", help="Replay SQLite grants into kernel backends (kmod/BPF)")
-    sub.add_parser("acl-cleanup",
-                   help="Remove mirrored Windows wsl_* users with no grants")
+    p = sub.add_parser("acl-cleanup",
+                       help="Remove mirrored Windows wsl_* users with no grants")
+    p.add_argument("--dry-run", action="store_true",
+                   help="List the accounts that would be removed, removing nothing")
 
     p = sub.add_parser("mount", help="Enable UGOW on a Windows drive")
     p.add_argument("drive", help="Drive letter (e.g. d, e, f)")

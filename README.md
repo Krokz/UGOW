@@ -13,7 +13,7 @@
 
 **U**nix **G**rant **O**verlay for **W**indows drives in WSL2.
 
-UGOW adds fine-grained, per-user write control to Windows drives mounted in WSL2. Write operations on `/mnt/c`, `/mnt/d`, etc. are gated by a SQLite-backed permission store and optionally mirrored to NTFS ACLs on the Windows host.
+UGOW adds fine-grained, per-user write control to Windows drives mounted in WSL2. Write operations on `/mnt/c`, `/mnt/d`, etc. are gated by a SQLite-backed permission store.
 
 ---
 
@@ -37,7 +37,7 @@ I couldn't find a clean solution, so I built one.
 - **Permission inheritance** -- a grant on a directory applies to all descendants.
 - **Root exemption** (BPF mode) -- root is always allowed through. In FUSE mode, root is remapped to the user who launched the shim, inheriting their W-bit rights. The kmod makes this a build-time choice (`CONFIG_SECURITY_UGOW_ROOT_EXEMPT`, default `y`).
 - **Audited denials** -- every refused operation is logged with the operation, UID, and mount-visible path (`journalctl -u wsl-fuse-shim@c.service`).
-- **ACL mirroring** -- best-effort creation of corresponding Windows local users (`wsl_<UID>`) and NTFS ACL grants via PowerShell/`icacls`.
+- **ACL mirroring (visibility only)** -- optionally records each grant on the Windows side as an NTFS ACE for a disabled local account `wsl_<UID>`, so it shows up in the folder's Security tab. It enforces nothing: WSL reaches NTFS as the Windows user who launched it, whatever the Linux UID, so an ACE for `wsl_<UID>` never changes what WSL can do.
 - **Unified CLI** -- `ugow allow`, `ugow deny`, `ugow check`, `ugow status`, `ugow list`, `ugow sync`, `ugow acl-cleanup` -- works identically across all backends.
 
 ---
@@ -127,12 +127,12 @@ This stops all services, removes installed files and BPF pins, and reloads syste
 | **Performance overhead** | Moderate (user/kernel bounce) | Near zero | Near zero |
 | **WSL automount** | Disabled (UGOW mounts drives) | Left enabled (BPF enforces on real mount) | Left enabled |
 | **Root bypasses enforcement?** | No (remapped to launching user) | Yes (uid 0 is always allowed) | Build-time choice: `CONFIG_SECURITY_UGOW_ROOT_EXEMPT` (default `y`) |
-| **Multi-drive** | `ugow mount d` | `ugow mount d` | Per-device opt-in via securityfs `devices` |
+| **Multi-drive** | `ugow mount d` | `ugow mount d` | `ugow mount d` |
 | **Grant interface** | SQLite | SQLite + BPF map | SQLite + securityfs |
 
 **FUSE and BPF are mutually exclusive.** The FUSE shim's own I/O to the backing filesystem would be blocked by BPF hooks, and BPF cannot see through the FUSE device. The installer detects conflicts and refuses to install if the other mode is active.
 
-The **kmod** (`kmod/ugow_lsm.c`) is a standalone option for custom WSL2 kernel builds. It is **experimental and unverified** -- it is not covered by the installer and has not been compiled or booted against a real kernel. See [docs/kmod.md](docs/kmod.md) for the build steps and the securityfs interface. The CLI auto-detects it via `/sys/kernel/security/ugow/`, registers the drive's device, and syncs grants to securityfs on `allow`/`deny`.
+The **kmod** (`kmod/ugow_lsm.c`) is a standalone option for custom WSL2 kernel builds. It is **experimental** -- it is not covered by the installer and has never been run on WSL2 itself, only on WSL kernels in QEMU. See [docs/kmod.md](docs/kmod.md) for the build steps and the securityfs interface. The CLI auto-detects it via `/sys/kernel/security/ugow/`, registers the drive's device, and syncs grants to securityfs on `allow`/`deny`.
 
 ---
 
@@ -148,7 +148,8 @@ sudo ugow check --user 9500 /mnt/c/data  # can UID 9500 write here?
 sudo ugow status /mnt/c/docker           # who can write here?
 sudo ugow list                           # show all grants
 sudo ugow sync                           # replay SQLite into kernel backends
-sudo ugow acl-cleanup                    # drop mirrored wsl_* users with no grants
+sudo ugow acl-cleanup --dry-run          # list mirrored wsl_* users with no grants
+sudo ugow acl-cleanup                    # ...and remove them
 ```
 
 Users can be specified by name or numeric UID. All commands require root (`sudo`). The `check` command uses `SUDO_UID` to test the *calling* user's permissions, not root's.
@@ -188,6 +189,16 @@ docker run --user 9500 \
 
 The container (UID 9500) will be able to write under `/data` only if you granted its W-bit.
 
+> **Containers running as root.** Docker runs a container as root unless you
+> pass `--user`, and each backend treats root differently:
+>
+> - **BPF** exempts root unconditionally, so a root container can write
+>   anywhere on an enforced drive. Always pass `--user`.
+> - **FUSE** remaps root to the user who launched the shim, so a root container
+>   gets that user's grants.
+> - **kmod** exempts root unless the kernel was built with
+>   `CONFIG_SECURITY_UGOW_ROOT_EXEMPT=n`.
+
 ---
 
 ## Architecture
@@ -197,7 +208,7 @@ The container (UID 9500) will be able to write under `/data` only if you granted
 Each drive gets its own isolated FUSE instance via a systemd template unit (`wsl-fuse-shim@<letter>.service`):
 
 ```
- /mnt/.<letter>-backing   <-- raw DrvFs, mounted metadata,umask=077,nosuid,nodev
+ /mnt/.ugow/<letter>      <-- raw DrvFs, mounted metadata,nosuid,nodev; /mnt/.ugow is root-only
           |
       FUSE shim            <-- UGOWShim (permission checks, W-bit enforcement)
           |
@@ -247,8 +258,8 @@ Compiled-in LSM hooks enforce on the devices userspace has registered:
 - **Path conversion** -- Linux paths under `/mnt/<drive>/...` are translated to Windows paths (e.g. `C:\...`) for ACL mirroring commands. Only a single-letter component counts as a drive, so real WSL mounts such as `/mnt/wsl` and `/mnt/wslg` are left alone.
 - **Backend detection** -- the CLI auto-detects active backends (BPF via `/sys/fs/bpf/ugow/grants`, kmod via `/sys/kernel/security/ugow/grant`) and syncs grants to all active backends on `allow`/`deny`.
 - **Atomic grants** -- `ugow allow` pushes to the active kernel backends *before* committing to SQLite and aborts with a non-zero exit if any of them refuses, so `ugow check` can never report a permission the kernel will deny. `ugow deny` runs in the opposite order (SQLite first), erring toward denial if a backend fails.
-- **DAC restoration** (BPF mode) -- `ugow allow` widens a path's Unix mode when it would block writes before the LSM hooks even run, records the original mode, and `ugow deny` restores it once no UID holds a grant on that path.
-- **Boot-time replay** -- kernel grants live in kernel memory, so `ugow-sync.service` is installed and enabled by default and replays SQLite into the active kernel backend at boot. In BPF mode the managed drive letters are recorded in `/var/lib/ugow/drives` and re-registered by `ugow_manage.py restore-devices`, since device numbers are reassigned on every WSL restart.
+- **DAC restoration** (BPF mode) -- `ugow allow` widens a path's Unix mode when it would block writes before the LSM hooks even run, records the original mode, and `ugow deny` restores it once no UID holds a grant on that path. Uninstalling restores the rest.
+- **Boot-time replay** -- kernel grants live in kernel memory, so `ugow-sync.service` is installed and enabled by default and replays SQLite into the active kernel backend at boot. The managed drive letters are recorded in `/var/lib/ugow/drives` and re-registered at boot too, since device numbers are reassigned on every WSL restart. A drive that is not mounted is skipped.
 
 ---
 
@@ -290,6 +301,7 @@ tests/
   test_permstore.py     Permission store unit tests
   test_shim_ops.py      FUSE shim operation tests
   test_cli.py           CLI and integration tests
+  test_bpf_manage.py    BPF manager tests (bpftool faked)
   test_path_conversion.py  Path conversion tests
   test_security.py      Denial and privilege-bit regression tests
 ```

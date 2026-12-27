@@ -17,6 +17,11 @@ from collections import OrderedDict
 
 DEFAULT_DB_PATH = "/var/lib/ugow/wperm.db"
 
+# Drive letters under UGOW management, for the kernel backends. Device numbers
+# are reassigned on every WSL restart, so the set of enforced drives has to be
+# recorded on disk and replayed at boot.
+DRIVES_FILE = "/var/lib/ugow/drives"
+
 _POWERSHELL_SEARCH = [
     "/mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe",
     "/mnt/c/Windows/SysWOW64/WindowsPowerShell/v1.0/powershell.exe",
@@ -64,6 +69,37 @@ def kernel_dev(st_dev):
     st_dev matches nothing and enforcement silently stops applying.
     """
     return (os.major(st_dev) << 20) | os.minor(st_dev)
+
+
+def read_drives():
+    """Return the recorded drive letters, or None if none were ever recorded."""
+    try:
+        with open(DRIVES_FILE) as f:
+            return [line.strip() for line in f if line.strip()]
+    except FileNotFoundError:
+        return None
+
+
+def write_drives(letters):
+    os.makedirs(os.path.dirname(DRIVES_FILE), exist_ok=True)
+    with open(DRIVES_FILE, "w") as f:
+        for letter in sorted(set(letters)):
+            f.write(letter + "\n")
+
+
+def on_root_fs(path):
+    """True if *path* lives on the Linux root filesystem.
+
+    The kernel backends enforce per device. When a drive is not mounted, its
+    mount point is an ordinary directory on the root filesystem, and enforcing
+    on *that* device would lock every non-root user out of the whole distro.
+    """
+    return os.stat(path).st_dev == os.stat("/").st_dev
+
+
+def is_mounted_drive(path):
+    """True if *path* is a mount point of something other than the root fs."""
+    return os.path.ismount(path) and not on_root_fs(path)
 
 
 def normalize_path(path):
@@ -161,6 +197,18 @@ class PermStore:
             "CREATE TABLE IF NOT EXISTS dac_modes ("
             "  path TEXT PRIMARY KEY,"
             "  mode INTEGER NOT NULL"
+            ")"
+        )
+        # The map key each BPF grant was given. The path stops leading to that
+        # inode once the directory is renamed or deleted, so revoking has to
+        # remember the key rather than derive it again.
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS bpf_keys ("
+            "  path TEXT NOT NULL,"
+            "  uid  INTEGER NOT NULL,"
+            "  ino  TEXT NOT NULL,"
+            "  dev  INTEGER NOT NULL,"
+            "  PRIMARY KEY (path, uid)"
             ")"
         )
         conn.commit()
@@ -341,6 +389,73 @@ class PermStore:
         conn.commit()
         return row[0]
 
+    def list_dac_modes(self):
+        """Return (path, original mode) for every path still widened."""
+        return self._conn().execute(
+            "SELECT path, mode FROM dac_modes ORDER BY path"
+        ).fetchall()
+
+    def widen_dac(self, path):
+        """Let DAC allow writes on *path*, remembering its original mode."""
+        mode = os.stat(path).st_mode
+        if mode & 0o222 == 0o222:
+            return
+        self.remember_dac_mode(path, mode)
+        os.chmod(path, mode | 0o222)
+
+    # -- BPF key bookkeeping ------------------------------------------------
+
+    def remember_bpf_key(self, path, uid, ino, dev):
+        """Record the map key a BPF grant was given.
+
+        Returns the key it replaces if no other grant uses that one, so the
+        caller can drop it from the map; otherwise None.
+        """
+        old = self.forget_bpf_key(path, uid)
+        conn = self._conn()
+        # TEXT: a 64-bit inode number can exceed SQLite's signed INTEGER.
+        conn.execute(
+            "INSERT INTO bpf_keys (path, uid, ino, dev) VALUES (?, ?, ?, ?)",
+            (normalize_path(path), uid, str(ino), dev),
+        )
+        conn.commit()
+        return old if old != (ino, dev) else None
+
+    def forget_bpf_key(self, path, uid):
+        """Remove and return a grant's recorded (ino, dev).
+
+        Returns None if there is none, or if another of *uid*'s grants has the
+        same key: a renamed directory granted again under its new name has two
+        paths but one map entry, which must outlive the first revoke.
+        """
+        path = normalize_path(path)
+        conn = self._conn()
+        row = conn.execute(
+            "SELECT ino, dev FROM bpf_keys WHERE path=? AND uid=?", (path, uid)
+        ).fetchone()
+        if row is None:
+            return None
+        conn.execute(
+            "DELETE FROM bpf_keys WHERE path=? AND uid=?", (path, uid)
+        )
+        conn.commit()
+        shared = conn.execute(
+            "SELECT 1 FROM bpf_keys WHERE uid=? AND ino=? AND dev=? LIMIT 1",
+            (uid, *row),
+        ).fetchone()
+        return None if shared else (int(row[0]), row[1])
+
+    def replace_bpf_keys(self, keys):
+        """Replace every recorded key with *keys*, {(path, uid): (ino, dev)}."""
+        conn = self._conn()
+        conn.execute("DELETE FROM bpf_keys")
+        conn.executemany(
+            "INSERT INTO bpf_keys (path, uid, ino, dev) VALUES (?, ?, ?, ?)",
+            [(normalize_path(path), uid, str(ino), dev)
+             for (path, uid), (ino, dev) in keys.items()],
+        )
+        conn.commit()
+
     def list_grants(self, uid=None):
         conn = self._conn()
         if uid is not None:
@@ -443,26 +558,37 @@ class PermStore:
             time.sleep(0.05)
         return True
 
-    def cleanup_acl(self):
-        """Remove Windows wsl_* users whose UID has zero grants in the DB."""
+    def cleanup_acl(self, dry_run=False):
+        """Remove Windows wsl_* users whose UID has zero grants in the DB.
+
+        Returns (removed, failed): the account names deleted -- or, with
+        *dry_run*, the ones that would be -- and those whose removal failed.
+        Raises AclMirrorUnavailable if the accounts cannot be listed, so a
+        caller never reports a cleanup that did not happen.
+        """
         active_uids = {
             row[0]
             for row in self._conn().execute("SELECT DISTINCT uid FROM wperms")
         }
-        result = subprocess.run(
-            [
-                _find_powershell(), "-Command",
-                "Get-LocalUser | Where-Object { $_.Name -like 'wsl_*' } "
-                "| Select-Object -ExpandProperty Name",
-            ],
-            capture_output=True,
-            text=True,
-            timeout=_ACL_CMD_TIMEOUT,
-        )
+        try:
+            result = subprocess.run(
+                [
+                    _find_powershell(), "-Command",
+                    "Get-LocalUser | Where-Object { $_.Name -like 'wsl_*' } "
+                    "| Select-Object -ExpandProperty Name",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=_ACL_CMD_TIMEOUT,
+            )
+        except (OSError, subprocess.TimeoutExpired) as e:
+            raise AclMirrorUnavailable(f"cannot list Windows accounts: {e}") from e
         if result.returncode != 0:
-            log.error("Failed to list wsl_* users: %s", result.stderr.strip())
-            return
+            raise AclMirrorUnavailable(
+                f"cannot list Windows accounts: {result.stderr.strip()}"
+            )
 
+        stale = []
         for line in result.stdout.strip().splitlines():
             name = line.strip()
             if not name.startswith("wsl_"):
@@ -472,19 +598,34 @@ class PermStore:
             except ValueError:
                 continue
             if uid not in active_uids:
+                stale.append(name)
+        if dry_run:
+            return stale, []
+
+        removed, failed = [], []
+        for name in stale:
+            try:
+                # -ErrorAction Stop: SilentlyContinue would exit 0 on failure.
                 rm = subprocess.run(
                     [
                         _find_powershell(), "-Command",
                         f"Remove-LocalUser -Name '{self._ps_escape(name)}' "
-                        f"-ErrorAction SilentlyContinue",
+                        f"-ErrorAction Stop",
                     ],
                     capture_output=True,
                     text=True,
                     timeout=_ACL_CMD_TIMEOUT,
                 )
-                if rm.returncode == 0:
-                    log.info("Removed stale Windows user: %s", name)
-                else:
-                    log.warning(
-                        "Failed to remove %s: %s", name, rm.stderr.strip()
-                    )
+            except (OSError, subprocess.TimeoutExpired) as e:
+                failed.append(name)
+                log.warning("Failed to remove %s: %s", name, e)
+                continue
+            if rm.returncode == 0:
+                removed.append(name)
+                log.info("Removed stale Windows user: %s", name)
+            else:
+                failed.append(name)
+                log.warning(
+                    "Failed to remove %s: %s", name, rm.stderr.strip()
+                )
+        return removed, failed

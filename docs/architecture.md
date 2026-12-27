@@ -38,7 +38,7 @@ UGOW sits between user applications and Windows drives mounted in WSL2, intercep
 Each drive gets its own isolated FUSE instance via a systemd template unit:
 
 ```
- /mnt/.<letter>-backing   <-- raw DrvFs, metadata,umask=077,nosuid,nodev
+ /mnt/.ugow/<letter>      <-- raw DrvFs, metadata,nosuid,nodev; /mnt/.ugow is root-only
           |
       FUSE shim            <-- UGOWShim (permission checks, W-bit enforcement)
           |
@@ -93,7 +93,7 @@ Compiled-in LSM hooks enforce on the devices userspace has registered:
 **Trade-offs:**
 
 - Same kernel-level enforcement as BPF mode
-- Requires a custom WSL2 kernel build, and is **experimental and unverified** -- see [kmod](kmod.md)
+- Requires a custom WSL2 kernel build, and is **experimental** -- see [kmod](kmod.md)
 - RCU-based hash table for lock-free reads on the hot path
 - Enforcement is opt-in per device: nothing is gated until a device is registered via securityfs, so enabling the LSM cannot by itself make a filesystem read-only
 - Root exemption is a build-time choice (`CONFIG_SECURITY_UGOW_ROOT_EXEMPT`, default `y`)
@@ -126,7 +126,9 @@ All backends share a single SQLite database at `/var/lib/ugow/wperm.db`.
 - **Idempotent**: granting the same path twice is a no-op
 - **Normalized**: paths are canonicalized before being stored or looked up, so trailing slashes and redundant separators resolve to the same grant. The ancestor walk never produces a trailing slash, so an unnormalized key would be a row that could never match
 
-A second table, `dac_modes`, records the original Unix mode of any path whose permissions BPF mode had to widen, so `ugow deny` can restore it rather than leaving the path world-writable after the hooks stop applying.
+A second table, `dac_modes`, records the original Unix mode of any path whose permissions BPF mode had to widen, so `ugow deny` can restore it rather than leaving the path world-writable after the hooks stop applying. `setup.sh --uninstall` restores any that are left.
+
+A third table, `bpf_keys`, records the inode and device each BPF grant was given, so `ugow deny` can remove the right map entry after the directory has been renamed or deleted.
 
 ### Caching
 
@@ -140,6 +142,8 @@ SQLite connections are per-thread (stored in `threading.local()`). WAL mode is e
 
 ### ACL mirroring
 
+ACL mirroring is a visibility aid, not an enforcement layer. WSL reaches NTFS as the Windows user who launched it, whatever the Linux UID, so an ACE for `wsl_<UID>` never changes what WSL can do. The mirrored ACEs only show the grant in a folder's Windows Security tab.
+
 When enabled (`--mirror-acl`), grant and revoke operations are queued to a background worker thread that:
 
 1. Creates a Windows local user `wsl_<UID>` if it doesn't exist, with a random password, and immediately disables it -- the account exists only as an ACL principal, nothing ever authenticates as it, and a disabled account's SID still resolves in ACLs
@@ -150,7 +154,7 @@ Grants are applied inheritably (`(OI)(CI)F`) and recursively (`/T`). Revoke uses
 
 Requesting `--mirror-acl` without Windows Administrator privileges raises `AclMirrorUnavailable`, which the CLI turns into an error message. The library never calls `sys.exit()` on its caller's behalf -- the FUSE daemon imports the same module and would otherwise die at startup with no explanation. Flushing pending ACL work is bounded (60 s) and returns a success flag rather than blocking forever if the worker thread has died.
 
-ACL mirroring is best-effort -- if it fails, the SQLite grant still succeeds and the W-bit enforcement layer works independently. `ugow acl-cleanup` removes mirrored `wsl_*` accounts whose UID no longer holds any grant.
+ACL mirroring is best-effort -- if it fails, the SQLite grant still succeeds and the W-bit enforcement layer works independently. `ugow acl-cleanup` removes mirrored `wsl_*` accounts whose UID no longer holds any grant; `--dry-run` lists them without removing anything.
 
 ### Path conversion
 
@@ -170,9 +174,9 @@ Because BPF grants are inode-keyed, this makes `ugow allow` on a nonexistent pat
 
 ## Boot-Time Replay
 
-Grants in the BPF map and the kmod's hash table live in kernel memory and are lost on every `wsl --shutdown`. `ugow-sync.service` is installed and enabled by default, is conditional on either backend's control file existing, and runs `ugow sync` to replay the SQLite store at boot.
+Grants in the BPF map and the kmod's hash table live in kernel memory and are lost on every `wsl --shutdown`. `ugow-sync.service` is installed and enabled by default and runs `ugow sync` to replay the SQLite store at boot, which does nothing if no kernel backend is active.
 
-BPF mode needs one more step: pins live in a tmpfs and device numbers are reassigned on each restart, so managed drive letters are recorded in `/var/lib/ugow/drives` and `ugow-bpf.service` runs `ugow_manage.py restore-devices` before syncing grants. Without it, drives other than C: would come back unenforced while still carrying the permissions `ugow allow` widened for them.
+Drives need replaying too: BPF pins live in a tmpfs and device numbers are reassigned on each restart, so managed drive letters are recorded in `/var/lib/ugow/drives` and `ugow-bpf.service` runs `ugow_manage.py restore-devices` before syncing grants; in kmod mode, `ugow sync` re-registers them itself. Drives that are not mounted are skipped. Without it, drives other than C: would come back unenforced while still carrying the permissions `ugow allow` widened for them.
 
 ## Project Layout
 
@@ -198,6 +202,7 @@ tests/
   test_permstore.py     Permission store unit tests
   test_shim_ops.py      FUSE shim operation tests
   test_cli.py           CLI and integration tests
+  test_bpf_manage.py    BPF manager tests (bpftool faked)
   test_path_conversion.py  Path conversion tests
   test_security.py      Denial and privilege-bit regression tests
 ```

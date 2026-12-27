@@ -29,7 +29,7 @@ The BPF programs hook into the kernel's LSM framework and check every write-clas
 Key advantage over the FUSE shim: **cannot be bypassed from userspace**. Every syscall path to the filesystem passes through the LSM hooks.
 
 !!! info "Root exemption"
-    Root (uid 0) is always exempt from enforcement to prevent system lockout.
+    Root (uid 0) is always exempt from enforcement to prevent system lockout. That includes containers: Docker runs a container as root unless it is started with `--user`, and such a container can write anywhere on an enforced drive.
 
 ## Prerequisites
 
@@ -115,7 +115,9 @@ The hooks read `cred->fsuid` from the current task rather than the real UID retu
 
 Only mounts registered via `ugow mount` trigger enforcement. This prevents accidental lockouts on system filesystems.
 
-Registered drive letters are recorded in `/var/lib/ugow/drives`. BPF pins live in a tmpfs and device numbers are reassigned on every `wsl --shutdown`, so `ugow-bpf.service` runs `ugow_manage.py restore-devices` at boot to re-register every recorded drive -- not just C:. A drive that came back unregistered would be unenforced while still carrying the widened permissions `ugow allow` gave it, so `restore-devices` fails loudly if a recorded drive cannot be re-registered.
+Registered drive letters are recorded in `/var/lib/ugow/drives`. BPF pins live in a tmpfs and device numbers are reassigned on every `wsl --shutdown`, so `ugow-bpf.service` runs `ugow_manage.py restore-devices` at boot to re-register every recorded drive -- not just C:. A drive that came back unregistered would be unenforced while still carrying the widened permissions `ugow allow` gave it, so `restore-devices` fails loudly if a mounted drive cannot be re-registered.
+
+A recorded drive that is not mounted at boot, such as an unplugged USB drive, is skipped with a warning; run `ugow mount <letter>` once it is mounted. UGOW never registers a mount point without a drive on it: that is a plain directory on the root filesystem, and enforcing on its device would stop every non-root user from writing anywhere in the distro.
 
 ### Cross-device rename protection
 
@@ -124,6 +126,10 @@ The rename hook checks both the source and destination directories against `targ
 ### Hard links are checked on both ends
 
 `inode_link` requires the W-bit on the destination's parent *and* on the existing file. Without the second check, linking a protected file into a granted directory would make it writable through its new name, since the ancestor walk starts from whichever path is used.
+
+### POSIX ACLs have their own hooks
+
+Since Linux 6.2, setting or removing a POSIX ACL calls `inode_set_acl` and `inode_remove_acl` rather than the xattr hooks, so both are gated separately. Without them, a file's owner could change its ACL without a grant.
 
 ### One object for 6.6 and 6.18 kernels
 
@@ -147,6 +153,9 @@ than work around them:
   still holds the old inode, so enforcement silently stops applying. Re-run
   `ugow allow` (or `ugow sync`) after such an operation. Path-based backends are
   unaffected.
+- **A rename carries the grant along.** The renamed directory keeps its inode, so
+  it stays writable under its new name. `ugow deny` on the original path still
+  revokes it, because the inode is recorded with each grant.
 - **Inheritance is capped at 64 levels** (`MAX_PATH_DEPTH` in `bpf/ugow.h`). A
   grant more than 64 directories above a deeply nested file will not be found,
   producing a false denial. The FUSE/SQLite ancestor walk is unbounded.
@@ -160,7 +169,7 @@ than work around them:
 
 If any of these matter for your workflow, use **FUSE mode** -- it matches on the
 path string and has none of these caveats (at the cost of a userspace round-trip
-per op). The kmod backend is also path-based but is experimental and unverified;
+per op). The kmod backend is also path-based but is experimental;
 see [kmod](kmod.md).
 
 ## Manual Usage
@@ -178,6 +187,7 @@ sudo python3 ugow_manage.py revoke 9500 /mnt/c/data
 sudo python3 ugow_manage.py remove-device /mnt/d  # stop enforcing a drive
 sudo python3 ugow_manage.py sync                  # sync SQLite -> BPF map
 sudo python3 ugow_manage.py list                  # show BPF map entries
+sudo python3 ugow_manage.py restore-modes         # undo permissions widened by grants
 sudo python3 ugow_manage.py unload                # detach and unpin
 ```
 

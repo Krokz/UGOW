@@ -1,8 +1,9 @@
 [Unit]
 Description=UGOW grant sync (replay SQLite into active kernel backends)
-After=local-fs.target
-ConditionPathExists=|/sys/kernel/security/ugow/grant
-ConditionPathExists=|/sys/fs/bpf/ugow/grants
+# Not conditional on a backend's control files: the kmod's are in securityfs,
+# which nothing mounts on WSL until `ugow sync` does. Without an active kernel
+# backend, sync exits cleanly.
+After=local-fs.target ugow-bpf.service
 
 [Service]
 Type=oneshot

@@ -13,9 +13,11 @@ sudo ugow allow <user> <path>
 | Argument | Description |
 |----------|-------------|
 | `user` | Username or numeric UID |
-| `path` | Absolute path to grant write access on |
+| `path` | Path to grant write access on |
 
 Grants are inherited -- granting a directory covers all files and subdirectories beneath it.
+
+The path is resolved before it is stored: made absolute, `..` and duplicate slashes removed, and symlinks followed. The kernel follows a symlink before any backend sees the path, so a grant stored under the link itself would never match. If the resolved path differs from what you typed, `ugow` prints a note. `deny`, `check` and `status` resolve the same way; `deny` also removes a grant stored under the unresolved path by an older version.
 
 ```bash
 sudo ugow allow ubuntu /mnt/c/docker
@@ -29,14 +31,14 @@ The grant is pushed to every active kernel backend *before* it is committed to S
 
 In BPF mode, `allow` also widens the path's Unix mode if it would block writes at the DAC layer before the LSM hooks run, recording the original mode so `deny` can put it back.
 
-??? info "ACL mirroring"
-    Pass `--mirror-acl` to also create a corresponding NTFS ACL grant on the Windows side via PowerShell. Requires an elevated (Administrator) Windows Terminal session.
+??? info "ACL mirroring (visibility only)"
+    Pass `--mirror-acl`, before the subcommand, to also record the grant on the Windows side. Requires an elevated (Administrator) Windows Terminal session.
 
     ```bash
-    sudo ugow allow --mirror-acl ubuntu /mnt/c/docker
+    sudo ugow --mirror-acl allow ubuntu /mnt/c/docker
     ```
 
-    This creates a Windows local user `wsl_<UID>` and grants it full control on the Windows path via `icacls`.
+    This creates a disabled Windows local user `wsl_<UID>` and grants it full control on the Windows path via `icacls`, so the grant shows up in the folder's Security tab. It does not enforce anything: WSL reaches NTFS as the Windows user who launched it, whatever the Linux UID, so an ACE for `wsl_<UID>` never changes what WSL can do. Enforcement comes only from the UGOW backend.
 
 ---
 
@@ -123,7 +125,7 @@ sudo ugow sync
 
 The BPF map and the kmod's grant table live in kernel memory and are lost on every `wsl --shutdown`, so they have to be repopulated from the authoritative SQLite store. `ugow-sync.service` is installed and enabled by default and runs this at boot; you only need to invoke it by hand after editing the database directly or after a backend was restarted independently.
 
-If no kernel backend is active the command reports that there is nothing to sync and exits `0`. In BPF mode it delegates to `ugow_manage.py sync`, which flushes stale map entries first. In kmod mode, grants whose path no longer exists are skipped (the device cannot be resolved without it) and reported as such; the SQLite grant stands and applies the next time `sync` runs. Any other backend error makes the command exit `1`.
+If no kernel backend is active the command reports that there is nothing to sync and exits `0`. In BPF mode it delegates to `ugow_manage.py sync`, which also removes stale map entries. In kmod mode it first re-registers the recorded drives. Grants whose path is missing or whose drive is not mounted are skipped and reported; the SQLite grant stands and applies the next time `sync` runs. Any other backend error makes the command exit `1`.
 
 ---
 
@@ -132,10 +134,11 @@ If no kernel backend is active the command reports that there is nothing to sync
 Remove mirrored Windows `wsl_<UID>` users that no longer hold any grant.
 
 ```bash
+sudo ugow acl-cleanup --dry-run   # list what would be removed
 sudo ugow acl-cleanup
 ```
 
-ACL mirroring creates a Windows local user per granted UID. Revoking the last grant for a UID drops its NTFS ACEs but leaves the account behind; this command lists the host's `wsl_*` users and deletes the ones whose UID has zero grants in the store. It has no effect if you have never used `--mirror-acl`.
+ACL mirroring creates a Windows local user per granted UID. Revoking the last grant for a UID drops its NTFS ACEs but leaves the account behind; this command lists the host's `wsl_*` users and deletes the ones whose UID has zero grants in the store. It prints each account it removed, or would remove with `--dry-run`, and exits non-zero if any removal failed or the accounts could not be listed. Removing accounts needs an elevated Windows session. It has no effect if you have never used `--mirror-acl`.
 
 ---
 
@@ -151,7 +154,7 @@ sudo ugow mount <drive>
 |----------|-------------|
 | `drive` | Drive letter (e.g. `d`, `e`, `f`) |
 
-In FUSE mode, this starts a systemd unit for the drive. In BPF mode, this registers the device in the BPF target map and records the drive letter in `/var/lib/ugow/drives`, so it is re-registered at the next boot -- device numbers are reassigned on every WSL restart, and a drive left out would come back unenforced.
+In FUSE mode, this starts a systemd unit for the drive. In BPF mode, this registers the device in the BPF target map and records the drive letter in `/var/lib/ugow/drives`, so it is re-registered at the next boot -- device numbers are reassigned on every WSL restart, and a drive left out would come back unenforced. In kmod mode it does the same through securityfs. Both refuse if no drive is mounted at `/mnt/<drive>`. BPF mode then reloads the grant map from SQLite, like `ugow sync`: grants are keyed by inode, which can change when a drive is remounted. If that reload fails, the command exits non-zero -- the drive is enforced, but its grants may be refused until `ugow sync` succeeds.
 
 ```bash
 sudo ugow mount d
@@ -171,7 +174,7 @@ sudo ugow unmount <drive>
 |----------|-------------|
 | `drive` | Drive letter (e.g. `d`, `e`, `f`) |
 
-In FUSE mode, this stops the systemd unit and re-mounts the drive as standard DrvFs. In BPF mode, this removes the device from the BPF target map and drops the drive letter from `/var/lib/ugow/drives`.
+In FUSE mode, this stops the systemd unit and re-mounts the drive as standard DrvFs. In BPF mode, this removes the device from the BPF target map and drops the drive letter from `/var/lib/ugow/drives`; kmod mode does the same through securityfs. A drive that is already unplugged can still be removed. In kmod mode, a later `ugow allow` on the drive starts enforcing it again.
 
 ```bash
 sudo ugow unmount d
@@ -187,15 +190,15 @@ List all drives currently managed by UGOW.
 sudo ugow drives
 ```
 
-Shows active FUSE units or BPF-registered devices, depending on the installed mode.
+Shows active FUSE units, or the drives registered with the BPF or kmod backend, depending on the installed mode.
 
 ---
 
 ## Hidden Flags
 
-These flags are available but hidden from `--help`:
+These flags are available but hidden from `--help`. They belong to `ugow` itself, so they go before the subcommand:
 
 | Flag | Description |
 |------|-------------|
 | `--db <path>` | Override the SQLite database path (default: `/var/lib/ugow/wperm.db`) |
-| `--mirror-acl` | Enable NTFS ACL mirroring on `allow`/`deny` operations |
+| `--mirror-acl` | Mirror `allow`/`deny` into NTFS ACLs for visibility; enforces nothing. Goes before the subcommand: `ugow --mirror-acl allow ...` |
