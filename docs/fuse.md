@@ -17,15 +17,14 @@ Userspace W-bit enforcement using a **FUSE overlay filesystem** -- the easiest b
                      └────────────────────────────────┘
                                  ^
                      ┌───────────┴───────────┐
-                     │   /mnt/.<letter>-      │
-                     │     backing            │
-                     │   (raw DrvFs,          │
-                     │    umask=077,          │
+                     │   /mnt/.ugow/<letter>  │
+                     │   (raw DrvFs in a      │
+                     │    root-only directory,│
                      │    nosuid, nodev)      │
                      └───────────────────────┘
 ```
 
-Each Windows drive gets its own isolated FUSE instance managed by a systemd template unit (`wsl-fuse-shim@<letter>.service`). The raw DrvFs is remounted under a hidden backing directory (`/mnt/.<letter>-backing`) with `metadata,umask=077,nosuid,nodev` -- `umask=077` makes it root-only, and `nosuid,nodev` mean it can never carry privilege bits or device nodes, since any granted user can write there through the shim. The FUSE shim presents the user-visible mount at `/mnt/<letter>`.
+Each Windows drive gets its own isolated FUSE instance managed by a systemd template unit (`wsl-fuse-shim@<letter>.service`). The raw DrvFs is remounted at `/mnt/.ugow/<letter>` with `metadata,nosuid,nodev`. `/mnt/.ugow` is mode `0700`, so only root can reach the ungated drive. A `umask=077` on the mount would not do instead: DrvFs applies it to every file without Linux metadata, and the shim passes those modes on, which would close `/mnt/<letter>` to everyone but root. `nosuid,nodev` mean it can never carry privilege bits or device nodes, since any granted user can write there through the shim. The FUSE shim presents the user-visible mount at `/mnt/<letter>`.
 
 Write-class VFS operations -- `access` (for `W_OK`), `open`, `create`, `truncate`, `mkdir`, `unlink`, `rmdir`, `rename`, `symlink`, `link`, `chmod`, and `utimens` -- are gated by the SQLite-backed permission store. Read operations pass through unmodified.
 

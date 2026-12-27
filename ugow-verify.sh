@@ -74,7 +74,7 @@ for cmd in python3 setpriv findmnt "$UGOW"; do
 done
 
 MNT=/mnt/$DRIVE
-BACKING=/mnt/.$DRIVE-backing
+BACKING=/mnt/.ugow/$DRIVE
 
 if [[ -z $TEST_UID ]]; then
   for ((u = 61000; u < 62000; u++)); do
@@ -118,6 +118,7 @@ import errno, os, sys
 op, *a = sys.argv[1:]
 ops = {
     "stat":      lambda: os.stat(a[0]),
+    "list":      lambda: os.listdir(a[0]),
     "read":      lambda: os.close(os.open(a[0], os.O_RDONLY)),
     "write":     lambda: os.close(os.open(a[0], os.O_WRONLY | os.O_APPEND)),
     "create":    lambda: os.close(os.open(a[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)),
@@ -283,6 +284,9 @@ check_backend() {
     else
       fail "backing mount options lack nosuid/nodev: $opts"
     fi
+    # Everything written there skips the shim, so only root may reach it.
+    expect EACCES "the backing mount is closed to other users" stat "$BACKING"
+    expect OK "$MNT itself is open to other users" list "$MNT"
     ;;
   bpf)
     if [[ ,$lsm, == *,bpf,* ]]; then pass "bpf is an active LSM"; else fail "bpf is not in the active LSM list; hooks load but never run"; fi

@@ -38,7 +38,7 @@ UGOW sits between user applications and Windows drives mounted in WSL2, intercep
 Each drive gets its own isolated FUSE instance via a systemd template unit:
 
 ```
- /mnt/.<letter>-backing   <-- raw DrvFs, metadata,umask=077,nosuid,nodev
+ /mnt/.ugow/<letter>      <-- raw DrvFs, metadata,nosuid,nodev; /mnt/.ugow is root-only
           |
       FUSE shim            <-- UGOWShim (permission checks, W-bit enforcement)
           |

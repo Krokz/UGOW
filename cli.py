@@ -734,7 +734,7 @@ def cmd_unmount(args):
         )
         if result.returncode == 0:
             subprocess.run(
-                ["umount", f"/mnt/.{letter}-backing"],
+                ["umount", f"/mnt/.ugow/{letter}"],
                 capture_output=True,
             )
             subprocess.run(
@@ -796,7 +796,7 @@ def cmd_drives(args):
             active, sub = parts[2], parts[3]
             letter = unit.split("@")[1].split(".")[0]
             status = f"{active} ({sub})"
-            print(f"{letter.upper()}:      /mnt/{letter:<12} /mnt/.{letter}-backing       {status}")
+            print(f"{letter.upper()}:      /mnt/{letter:<12} /mnt/.ugow/{letter:<12} {status}")
 
     else:
         enforced = []
