@@ -32,8 +32,10 @@ from permstore import (  # noqa: E402
     DEFAULT_DB_PATH,
     PermStore,
     _path_ancestors,
+    backend_dev,
+    drive_dev,
+    drive_of_dev,
     is_mounted_drive,
-    kernel_dev,
     on_root_fs,
     read_drives,
     write_drives,
@@ -134,9 +136,9 @@ def _run(cmd):
 
 
 def _bpf_key(path):
-    """Return the (inode, kernel dev_t) that identifies *path* to the BPF map."""
+    """Return the (inode, device) that identifies *path* to the BPF map."""
     st = os.stat(path)
-    return st.st_ino, kernel_dev(st.st_dev)
+    return st.st_ino, backend_dev(st.st_dev)
 
 
 def _bpf_key_hex(uid, ino, dev):
@@ -226,8 +228,29 @@ def _mount_point(path):
         path = parent
 
 
+def _kmod_knows_drives():
+    """True if the kmod identifies 9p mounts by drive letter.
+
+    One built before it did goes by each mount's own device number, and would
+    accept a drive's number without ever enforcing it.
+    """
+    try:
+        with open(f"{KMOD_SECURITYFS}/features") as f:
+            return "drive-letters" in f.read().split()
+    except OSError:
+        return False
+
+
+def _kmod_drive_dev(letter):
+    dev = drive_dev(letter)
+    return f"{dev >> 20}:{dev & 0xFFFFF}"
+
+
 def _kmod_key(path, must_exist=True):
-    """Return (dev, superblock-relative path) for *path*.
+    """Return the (dev, path) the kmod knows *path* by.
+
+    On a 9p mount of a Windows drive that is the drive and the path from the
+    drive's root; anywhere else, the mount's device and the path from its root.
 
     With must_exist=False the device comes from the nearest existing ancestor,
     so a grant can still be named after its directory was renamed or deleted.
@@ -249,6 +272,10 @@ def _kmod_key(path, must_exist=True):
     rel = path if mount == "/" else path[len(mount):]
     if not rel.startswith("/"):
         rel = "/" + rel
+    drive = drive_of_dev(st.st_dev) if _kmod_knows_drives() else None
+    if drive:
+        letter, folder = drive
+        dev, rel = _kmod_drive_dev(letter), folder + rel
     return dev, os.path.normpath(rel)
 
 
@@ -554,11 +581,23 @@ def cmd_sync(args):
 
     if has_kmod:
         drives = _kmod_drives(store)
+        if not _kmod_knows_drives():
+            print("  warning: this kernel's UGOW module enforces only the "
+                  "mounts at /mnt/<letter>; rebuild it to cover other mounts "
+                  "of the same drives", file=sys.stderr)
         for letter in sorted(drives):
             mount_path = f"/mnt/{letter}"
             if not is_mounted_drive(mount_path):
-                print(f"  {mount_path} is not mounted; run "
-                      f"'ugow mount {letter}' once it is", file=sys.stderr)
+                # Enforce on the letter, to cover a mount made later.
+                if _kmod_knows_drives():
+                    err = _kmod_securityfs_write(
+                        "devices", f"+{_kmod_drive_dev(letter)}")
+                    if err:
+                        print(f"  {err}", file=sys.stderr)
+                        failed = True
+                print(f"  {mount_path} is not mounted; run 'ugow mount "
+                      f"{letter}' once it is, to load its grants",
+                      file=sys.stderr)
                 continue
             err = _kmod_register_device(mount_path)
             if err:
@@ -771,7 +810,8 @@ def cmd_unmount(args):
             dev, _ = _kmod_key(f"/mnt/{letter}")
         except OSError:
             dev = None   # unplugged; still drop it from the recorded set
-        if dev in _kmod_devices():
+        # The letter is registered even while nothing is mounted there.
+        for dev in {dev, _kmod_drive_dev(letter)} & _kmod_devices():
             err = _kmod_securityfs_write("devices", f"-{dev}")
             if err:
                 print(f"Error: {err}", file=sys.stderr)
@@ -816,14 +856,14 @@ def cmd_drives(args):
             if not os.path.isdir(mount_path):
                 continue
             try:
-                st = os.stat(mount_path)
+                if mode == "kmod":
+                    if _kmod_key(mount_path)[0] in kmod_devs:
+                        enforced.append(letter)
+                    continue
+                dev = _bpf_key(mount_path)[1]
             except OSError:
                 continue
-            if mode == "kmod":
-                if f"{os.major(st.st_dev)}:{os.minor(st.st_dev)}" in kmod_devs:
-                    enforced.append(letter)
-                continue
-            dev_key = struct.pack("=I", kernel_dev(st.st_dev))
+            dev_key = struct.pack("=I", dev)
             key_hex = " ".join(f"0x{b:02x}" for b in dev_key)
             result = _run(
                 ["bpftool", "map", "lookup", "pinned",

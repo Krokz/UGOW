@@ -8,9 +8,9 @@
  *
  * Only enforces on devices listed in the target_devs map, which the
  * userspace loader populates from the mounts it has been told to manage
- * (recorded in /var/lib/ugow/drives and replayed at boot).  Keying on the
- * device rather than the filesystem type keeps this working across WSL
- * releases, which have shipped /mnt/c as 9p and as virtiofs.
+ * (recorded in /var/lib/ugow/drives and replayed at boot).  A 9p mount of a
+ * Windows drive counts as the drive, so every mount of it is covered; any
+ * other mount, including virtiofs, goes by its own device number.
  *
  * Compile:
  *   clang -O2 -g -target bpf -D__TARGET_ARCH_x86 \
@@ -64,9 +64,8 @@ struct {
 } grants SEC(".maps");
 
 /*
- * Device filter: dev_t -> 1.
+ * Device filter: device, as sb_device() returns it -> 1.
  * Only devices present here are subject to W-bit enforcement.
- * The loader adds the dev_t of each 9P mount (e.g. /mnt/c).
  */
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
@@ -74,6 +73,17 @@ struct {
 	__type(key, __u32);
 	__type(value, __u8);
 } target_devs SEC(".maps");
+
+/*
+ * Inode number of the PID namespace of the distro that loaded the programs.
+ * All WSL distros share one kernel, so these hooks run for the others too.
+ */
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 1);
+	__type(key, __u32);
+	__type(value, __u32);
+} home_pidns SEC(".maps");
 
 /* ------------------------------------------------------------------ */
 /* Helpers                                                            */
@@ -91,21 +101,119 @@ static __u64 (* const ugow_get_func_arg_cnt)(void *ctx) =
 	(void *)BPF_FUNC_get_func_arg_cnt;
 
 /*
- * Check whether the device backing this inode is one we enforce on.
+ * The one field needed from fs/9p's private session struct.  Declared here
+ * because vmlinux.h lacks the struct when 9p is a module in the kernel it was
+ * generated from; CO-RE fills in the offset at load time.
  */
-static __always_inline bool is_target_dev_num(__u32 dev)
+struct v9fs_session_info___ugow {
+	char *aname;
+} __attribute__((preserve_access_index));
+
+#define UGOW_V9FS_MAGIC		0x01021997
+
+/* What WSL passes as the 9p aname, up to the drive letter. */
+#define UGOW_ANAME_PREFIX	"drvfs;path="
+#define UGOW_ANAME_LETTER	(sizeof(UGOW_ANAME_PREFIX) - 1)
+
+/*
+ * Drive letter @sb is a 9p mount of, in lower case, or 0 if it is not one.
+ * WSL's aname reads "drvfs;path=C:\;uid=1000;..."; a folder of the drive
+ * mounted on its own has a longer path after the colon.
+ */
+static __always_inline __u32 drive_letter(struct super_block *sb)
 {
-	return bpf_map_lookup_elem(&target_devs, &dev) != NULL;
+	char aname[UGOW_ANAME_LETTER + 4] = {};
+	struct v9fs_session_info___ugow *ses;
+	char letter, end;
+
+	if (BPF_CORE_READ(sb, s_magic) != UGOW_V9FS_MAGIC)
+		return 0;
+	ses = BPF_CORE_READ(sb, s_fs_info);
+	if (!bpf_core_field_exists(ses->aname))
+		return 0;
+	if (bpf_probe_read_kernel_str(aname, sizeof(aname),
+				      BPF_CORE_READ(ses, aname)) < 0)
+		return 0;
+
+#pragma unroll
+	for (int i = 0; i < UGOW_ANAME_LETTER; i++)
+		if (aname[i] != UGOW_ANAME_PREFIX[i])
+			return 0;
+
+	letter = aname[UGOW_ANAME_LETTER] | 0x20;
+	end = aname[UGOW_ANAME_LETTER + 2];
+	if (letter < 'a' || letter > 'z' || aname[UGOW_ANAME_LETTER + 1] != ':')
+		return 0;
+	if (end && end != '\\' && end != '/' && end != ';')
+		return 0;
+	return letter;
 }
 
-static __always_inline bool is_target_dev(struct inode *inode)
+/* The device @sb is enforced as: its drive if it has one, else its own. */
+static __always_inline __u32 sb_device(struct super_block *sb)
 {
-	return is_target_dev_num(BPF_CORE_READ(inode, i_sb, s_dev));
+	__u32 letter = drive_letter(sb);
+
+	return letter ? UGOW_DRIVE_DEV(letter) : BPF_CORE_READ(sb, s_dev);
 }
 
-static __always_inline bool is_target_dentry(struct dentry *dentry)
+/*
+ * True if the current task belongs to the distro that loaded the programs.
+ *
+ * Each distro has a PID namespace of its own, and containers nest inside
+ * their distro's, so look for it among the task's namespaces from the inside
+ * out.  Only a privileged process can move out of one.  Anything unexpected
+ * counts as belonging, so that it is enforced rather than let through.
+ */
+static __always_inline bool in_home_distro(void)
 {
-	return is_target_dev_num(BPF_CORE_READ(dentry, d_sb, s_dev));
+	struct task_struct *task = (struct task_struct *)bpf_get_current_task_btf();
+	struct pid_namespace *ns;
+	__u32 zero = 0, *home;
+
+	home = bpf_map_lookup_elem(&home_pidns, &zero);
+	if (!home || !*home)
+		return true;
+
+	ns = BPF_CORE_READ(task, nsproxy, pid_ns_for_children);
+	if (!ns)
+		return true;
+	for (int i = 0; i <= MAX_PIDNS_DEPTH; i++) {
+		if (BPF_CORE_READ(ns, ns.inum) == *home)
+			return true;
+		ns = BPF_CORE_READ(ns, parent);
+		if (!ns)
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Device to check grants under if @sb is one we enforce on, else 0.
+ *
+ * A drive letter means the same drive in every distro, unlike a device
+ * number, so it only counts for tasks of our own distro: the users of another
+ * one could be locked out of the drive with no way to grant them access.
+ */
+static __always_inline __u32 target_dev_sb(struct super_block *sb)
+{
+	__u32 dev = sb_device(sb);
+
+	if (!bpf_map_lookup_elem(&target_devs, &dev))
+		return 0;
+	if (dev >> 20 == UGOW_DRIVE_MAJOR && !in_home_distro())
+		return 0;
+	return dev;
+}
+
+static __always_inline __u32 target_dev(struct inode *inode)
+{
+	return target_dev_sb(BPF_CORE_READ(inode, i_sb));
+}
+
+static __always_inline __u32 target_dev_dentry(struct dentry *dentry)
+{
+	return target_dev_sb(BPF_CORE_READ(dentry, d_sb));
 }
 
 /*
@@ -126,13 +234,16 @@ static __always_inline __u32 current_fsuid(void)
 /*
  * Walk from @dentry upward through the tree, checking the grants map
  * at each level.  Returns 0 (allow) if any ancestor has a grant, or
- * -EACCES if none do.
+ * -EACCES if none do.  @dev is what target_dev() returned for the
+ * filesystem, which the walk never leaves.
  */
-static __always_inline int check_wbit_dentry(struct dentry *dentry, __u32 uid)
+static __always_inline int check_wbit_dentry(struct dentry *dentry, __u32 dev,
+					     __u32 uid)
 {
 	struct grant_key key = {};
 	struct dentry *parent;
 
+	key.dev = dev;
 	key.uid = uid;
 
 	for (int i = 0; i < MAX_PATH_DEPTH; i++) {
@@ -141,7 +252,6 @@ static __always_inline int check_wbit_dentry(struct dentry *dentry, __u32 uid)
 			break;
 
 		key.ino = BPF_CORE_READ(d_inode, i_ino);
-		key.dev = BPF_CORE_READ(d_inode, i_sb, s_dev);
 
 		if (bpf_map_lookup_elem(&grants, &key))
 			return 0;
@@ -159,10 +269,11 @@ static __always_inline int check_wbit_dentry(struct dentry *dentry, __u32 uid)
  * Same check but starting from the parent of @dentry (for create-like
  * operations where the entry doesn't exist yet).
  */
-static __always_inline int check_parent_wbit(struct dentry *dentry, __u32 uid)
+static __always_inline int check_parent_wbit(struct dentry *dentry, __u32 dev,
+					     __u32 uid)
 {
 	struct dentry *parent = BPF_CORE_READ(dentry, d_parent);
-	return check_wbit_dentry(parent, uid);
+	return check_wbit_dentry(parent, dev, uid);
 }
 
 /* ------------------------------------------------------------------ */
@@ -177,14 +288,15 @@ int BPF_PROG(ugow_file_open, struct file *file)
 
 	if (!(mode & 2))   /* FMODE_WRITE = 2 */
 		return 0;
-	if (!is_target_dev(inode))
+	__u32 dev = target_dev(inode);
+	if (!dev)
 		return 0;
 
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
 	struct dentry *dentry = BPF_CORE_READ(file, f_path.dentry);
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 SEC("lsm/inode_permission")
@@ -192,7 +304,8 @@ int BPF_PROG(ugow_inode_permission, struct inode *inode, int mask)
 {
 	if (!(mask & 2))   /* MAY_WRITE = 2 */
 		return 0;
-	if (!is_target_dev(inode))
+	__u32 dev = target_dev(inode);
+	if (!dev)
 		return 0;
 
 	__u32 uid = current_fsuid();
@@ -213,7 +326,7 @@ int BPF_PROG(ugow_inode_permission, struct inode *inode, int mask)
 	if (!first)
 		return 0;
 	struct dentry *dentry = container_of(first, struct dentry, d_u.d_alias);
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 /*
@@ -249,27 +362,29 @@ int ugow_inode_setattr(unsigned long long *ctx)
 
 	if (!(BPF_CORE_READ(attr, ia_valid) & UGOW_GATED_ATTRS))
 		return 0;
-	if (!is_target_dentry(dentry))
+	__u32 dev = target_dev_dentry(dentry);
+	if (!dev)
 		return 0;
 
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 /* inode_create covers only regular files; this covers FIFOs, sockets and
  * device nodes. */
 SEC("lsm/inode_mknod")
 int BPF_PROG(ugow_inode_mknod, struct inode *dir, struct dentry *dentry,
-	     umode_t mode, dev_t dev)
+	     umode_t mode, dev_t rdev)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_parent_wbit(dentry, uid);
+	return check_parent_wbit(dentry, dev, uid);
 }
 
 SEC("lsm/inode_setxattr")
@@ -277,24 +392,26 @@ int BPF_PROG(ugow_inode_setxattr, struct mnt_idmap *idmap,
 	     struct dentry *dentry, const char *name, const void *value,
 	     __u64 size, int flags)
 {
-	if (!is_target_dentry(dentry))
+	__u32 dev = target_dev_dentry(dentry);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 SEC("lsm/inode_removexattr")
 int BPF_PROG(ugow_inode_removexattr, struct mnt_idmap *idmap,
 	     struct dentry *dentry, const char *name)
 {
-	if (!is_target_dentry(dentry))
+	__u32 dev = target_dev_dentry(dentry);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 /*
@@ -306,49 +423,53 @@ int BPF_PROG(ugow_inode_set_acl, struct mnt_idmap *idmap,
 	     struct dentry *dentry, const char *acl_name,
 	     struct posix_acl *kacl)
 {
-	if (!is_target_dentry(dentry))
+	__u32 dev = target_dev_dentry(dentry);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 SEC("lsm/inode_remove_acl")
 int BPF_PROG(ugow_inode_remove_acl, struct mnt_idmap *idmap,
 	     struct dentry *dentry, const char *acl_name)
 {
-	if (!is_target_dentry(dentry))
+	__u32 dev = target_dev_dentry(dentry);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_wbit_dentry(dentry, uid);
+	return check_wbit_dentry(dentry, dev, uid);
 }
 
 SEC("lsm/inode_create")
 int BPF_PROG(ugow_inode_create, struct inode *dir, struct dentry *dentry,
 	     umode_t mode)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_parent_wbit(dentry, uid);
+	return check_parent_wbit(dentry, dev, uid);
 }
 
 SEC("lsm/inode_link")
 int BPF_PROG(ugow_inode_link, struct dentry *old_dentry, struct inode *dir,
 	     struct dentry *new_dentry)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
 
-	int ret = check_parent_wbit(new_dentry, uid);
+	int ret = check_parent_wbit(new_dentry, dev, uid);
 	if (ret)
 		return ret;
 
@@ -358,53 +479,57 @@ int BPF_PROG(ugow_inode_link, struct dentry *old_dentry, struct inode *dir,
 	 * inside a granted directory would otherwise make a protected file
 	 * writable through its second name.
 	 */
-	return check_wbit_dentry(old_dentry, uid);
+	return check_wbit_dentry(old_dentry, dev, uid);
 }
 
 SEC("lsm/inode_unlink")
 int BPF_PROG(ugow_inode_unlink, struct inode *dir, struct dentry *dentry)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_parent_wbit(dentry, uid);
+	return check_parent_wbit(dentry, dev, uid);
 }
 
 SEC("lsm/inode_symlink")
 int BPF_PROG(ugow_inode_symlink, struct inode *dir, struct dentry *dentry,
 	     const char *old_name)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_parent_wbit(dentry, uid);
+	return check_parent_wbit(dentry, dev, uid);
 }
 
 SEC("lsm/inode_mkdir")
 int BPF_PROG(ugow_inode_mkdir, struct inode *dir, struct dentry *dentry,
 	     umode_t mode)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_parent_wbit(dentry, uid);
+	return check_parent_wbit(dentry, dev, uid);
 }
 
 SEC("lsm/inode_rmdir")
 int BPF_PROG(ugow_inode_rmdir, struct inode *dir, struct dentry *dentry)
 {
-	if (!is_target_dev(dir))
+	__u32 dev = target_dev(dir);
+	if (!dev)
 		return 0;
 	__u32 uid = current_fsuid();
 	if (uid == 0)
 		return 0;
-	return check_parent_wbit(dentry, uid);
+	return check_parent_wbit(dentry, dev, uid);
 }
 
 SEC("lsm/inode_rename")
@@ -416,12 +541,14 @@ int BPF_PROG(ugow_inode_rename, struct inode *old_dir,
 	if (uid == 0)
 		return 0;
 
-	if (is_target_dev(old_dir)) {
-		int ret = check_parent_wbit(old_dentry, uid);
+	__u32 dev = target_dev(old_dir);
+	if (dev) {
+		int ret = check_parent_wbit(old_dentry, dev, uid);
 		if (ret)
 			return ret;
 	}
-	if (is_target_dev(new_dir))
-		return check_parent_wbit(new_dentry, uid);
+	dev = target_dev(new_dir);
+	if (dev)
+		return check_parent_wbit(new_dentry, dev, uid);
 	return 0;
 }

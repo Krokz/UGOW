@@ -16,6 +16,17 @@
  * on D: differ in device.  Userspace does the mountpoint arithmetic and sends
  * both halves.
  *
+ * A Windows drive can be mounted more than once -- WSL itself mounts each one
+ * a second time, in another mount namespace, for elevated terminals -- and
+ * every 9p mount gets a device number of its own.  So a 9p mount of a drive is
+ * identified by its letter instead, as MKDEV(UGOW_DRIVE_MAJOR, letter), with
+ * paths taken from the root of the drive.  Enforcement and grants then cover
+ * every mount of it.
+ *
+ * All WSL distros share this kernel, and a letter means the same drive in each
+ * of them.  A letter therefore only counts for the distro that registered it,
+ * told apart by PID namespace; see ugow_task_target().
+ *
  * Devices are registered explicitly, mirroring the BPF backend's target_devs
  * map: a superblock nobody registered is not enforced at all.  That keeps a
  * freshly booted system usable before grants have been replayed, and avoids
@@ -27,6 +38,7 @@
  * needs lsm_count.patch (see kmod/README.md).
  */
 
+#include <linux/ctype.h>
 #include <linux/lsm_hooks.h>
 #include <linux/security.h>
 #include <linux/fs.h>
@@ -40,7 +52,10 @@
 #include <linux/seq_file.h>
 #include <linux/uaccess.h>
 #include <linux/kdev_t.h>
+#include <linux/magic.h>
 #include <linux/version.h>
+#include <linux/pid_namespace.h>
+#include <linux/sched.h>
 
 /*
  * Since 6.12 the kernel sizes its per-hook static call tables and its LSM
@@ -52,45 +67,103 @@
 #error "include/linux/lsm_count.h does not count UGOW: apply kmod/lsm_count.patch"
 #endif
 
+#if IS_BUILTIN(CONFIG_9P_FS)
+#include <net/9p/9p.h>
+#include "../../fs/9p/v9fs.h"
+#endif
+
 #define UGOW_NAME	"ugow"
 #define UGOW_HT_BITS	10		/* 1024 buckets */
 #define UGOW_PATH_MAX	4096
 #define UGOW_MAX_DEVS	64
 
+/*
+ * Highest major a dev_t can hold; Linux assigns none above 511.  permstore.py
+ * and bpf/ugow.h derive the same number; keep them in step.
+ */
+#define UGOW_DRIVE_MAJOR	4095
+
 /* ------------------------------------------------------------------ */
 /* Registered devices                                                 */
 /*                                                                    */
 /* Read on every gated operation and written only from securityfs, so  */
-/* reads are lock-free: dev_t is u32, slots are published with a       */
+/* reads are lock-free: a target is a u64, slots are published with a  */
 /* single store, and a stale read can only mean "one operation used    */
 /* the previous registration state".                                   */
 /* ------------------------------------------------------------------ */
 
-static dev_t ugow_devs[UGOW_MAX_DEVS];	/* 0 == empty slot */
+/*
+ * What is enforced, and what a grant is for: a device in the low half and, for
+ * a drive letter, the inode number of the owning PID namespace in the high
+ * half.  Like device numbers, those are reused once a distro has stopped.
+ */
+typedef u64 ugow_target_t;
+
+static ugow_target_t ugow_target(dev_t dev, const struct pid_namespace *ns)
+{
+	if (MAJOR(dev) != UGOW_DRIVE_MAJOR)
+		return dev;
+	return (u64)ns->ns.inum << 32 | dev;
+}
+
+static dev_t ugow_target_dev(ugow_target_t target)
+{
+	return (dev_t)target;
+}
+
+/* True unless @target is a drive registered from another PID namespace. */
+static bool ugow_target_visible(ugow_target_t target)
+{
+	return target == ugow_target(ugow_target_dev(target),
+				     task_active_pid_ns(current));
+}
+
+static ugow_target_t ugow_devs[UGOW_MAX_DEVS];	/* 0 == empty slot */
 static DEFINE_SPINLOCK(ugow_dev_lock);
 
-static bool ugow_dev_enforced(dev_t dev)
+static bool ugow_target_enforced(ugow_target_t target)
 {
 	int i;
 
-	if (!dev)
+	if (!target)
 		return false;
 	for (i = 0; i < UGOW_MAX_DEVS; i++)
-		if (READ_ONCE(ugow_devs[i]) == dev)
+		if (READ_ONCE(ugow_devs[i]) == target)
 			return true;
 	return false;
 }
 
-static int ugow_dev_add(dev_t dev)
+/*
+ * Return the target @dev is enforced as for the current task, or 0 if it is
+ * not.  Containers nest inside their distro's PID namespace, so a drive letter
+ * counts if any namespace the task is in registered it.
+ */
+static ugow_target_t ugow_task_target(dev_t dev)
+{
+	const struct pid_namespace *ns;
+
+	if (MAJOR(dev) != UGOW_DRIVE_MAJOR)
+		return ugow_target_enforced(dev) ? dev : 0;
+
+	for (ns = task_active_pid_ns(current); ns; ns = ns->parent) {
+		ugow_target_t target = ugow_target(dev, ns);
+
+		if (ugow_target_enforced(target))
+			return target;
+	}
+	return 0;
+}
+
+static int ugow_dev_add(ugow_target_t target)
 {
 	int i, free_slot = -1;
 
-	if (!dev)
+	if (!target)
 		return -EINVAL;
 
 	spin_lock(&ugow_dev_lock);
 	for (i = 0; i < UGOW_MAX_DEVS; i++) {
-		if (ugow_devs[i] == dev) {
+		if (ugow_devs[i] == target) {
 			spin_unlock(&ugow_dev_lock);
 			return 0;
 		}
@@ -101,18 +174,18 @@ static int ugow_dev_add(dev_t dev)
 		spin_unlock(&ugow_dev_lock);
 		return -ENOSPC;
 	}
-	WRITE_ONCE(ugow_devs[free_slot], dev);
+	WRITE_ONCE(ugow_devs[free_slot], target);
 	spin_unlock(&ugow_dev_lock);
 	return 0;
 }
 
-static int ugow_dev_del(dev_t dev)
+static int ugow_dev_del(ugow_target_t target)
 {
 	int i, ret = -ENOENT;
 
 	spin_lock(&ugow_dev_lock);
 	for (i = 0; i < UGOW_MAX_DEVS; i++) {
-		if (ugow_devs[i] == dev) {
+		if (ugow_devs[i] == target) {
 			WRITE_ONCE(ugow_devs[i], 0);
 			ret = 0;
 			break;
@@ -123,14 +196,14 @@ static int ugow_dev_del(dev_t dev)
 }
 
 /* ------------------------------------------------------------------ */
-/* Grant table: hash(dev, path, uid) -> entry                         */
+/* Grant table: hash(target, path, uid) -> entry                      */
 /* ------------------------------------------------------------------ */
 
 struct ugow_grant {
 	struct hlist_node	node;
 	struct rcu_head		rcu;
 	kuid_t			uid;
-	dev_t			dev;
+	ugow_target_t		target;
 	char			path[];		/* superblock-relative */
 };
 
@@ -143,28 +216,28 @@ static DEFINE_SPINLOCK(ugow_lock);
  * so handing them a pre-computed bucket would hash twice and file entries in a
  * bucket lookups never visit.
  */
-static u32 grant_key(dev_t dev, const char *path, kuid_t uid)
+static u32 grant_key(ugow_target_t target, const char *path, kuid_t uid)
 {
 	u32 h = full_name_hash(NULL, path, strlen(path));
 
-	return h ^ __kuid_val(uid) ^ (u32)dev;
+	return h ^ __kuid_val(uid) ^ (u32)target;
 }
 
-static bool grant_matches(const struct ugow_grant *g, dev_t dev,
+static bool grant_matches(const struct ugow_grant *g, ugow_target_t target,
 			  const char *path, kuid_t uid)
 {
-	return g->dev == dev && uid_eq(g->uid, uid) &&
+	return g->target == target && uid_eq(g->uid, uid) &&
 	       strcmp(g->path, path) == 0;
 }
 
 /* Read-side lookup -- caller must hold rcu_read_lock(). */
-static bool ugow_has_grant_rcu(dev_t dev, const char *path, kuid_t uid)
+static bool ugow_has_grant_rcu(ugow_target_t target, const char *path, kuid_t uid)
 {
 	struct ugow_grant *g;
-	u32 key = grant_key(dev, path, uid);
+	u32 key = grant_key(target, path, uid);
 
 	hash_for_each_possible_rcu(ugow_grants, g, node, key) {
-		if (grant_matches(g, dev, path, uid))
+		if (grant_matches(g, target, path, uid))
 			return true;
 	}
 	return false;
@@ -175,19 +248,19 @@ static bool ugow_has_grant_rcu(dev_t dev, const char *path, kuid_t uid)
  * semantics of the userspace shim: a grant on a directory covers all
  * descendants.  @path is modified in place (a private buffer).
  */
-static bool ugow_check_wbit(dev_t dev, char *path, kuid_t uid)
+static bool ugow_check_wbit(ugow_target_t target, char *path, kuid_t uid)
 {
 	char *slash;
 	bool found;
 
 	rcu_read_lock();
 	for (;;) {
-		found = ugow_has_grant_rcu(dev, path, uid);
+		found = ugow_has_grant_rcu(target, path, uid);
 		if (found)
 			break;
 		slash = strrchr(path, '/');
 		if (!slash || slash == path) {
-			found = ugow_has_grant_rcu(dev, "/", uid);
+			found = ugow_has_grant_rcu(target, "/", uid);
 			break;
 		}
 		*slash = '\0';
@@ -200,22 +273,22 @@ static bool ugow_check_wbit(dev_t dev, char *path, kuid_t uid)
 /* Grant management (called from securityfs write handlers)           */
 /* ------------------------------------------------------------------ */
 
-static int ugow_add_grant(dev_t dev, const char *path, kuid_t uid)
+static int ugow_add_grant(ugow_target_t target, const char *path, kuid_t uid)
 {
 	struct ugow_grant *g, *existing;
 	size_t plen = strlen(path) + 1;
-	u32 key = grant_key(dev, path, uid);
+	u32 key = grant_key(target, path, uid);
 
 	g = kmalloc(sizeof(*g) + plen, GFP_KERNEL);
 	if (!g)
 		return -ENOMEM;
 	g->uid = uid;
-	g->dev = dev;
+	g->target = target;
 	memcpy(g->path, path, plen);
 
 	spin_lock(&ugow_lock);
 	hash_for_each_possible(ugow_grants, existing, node, key) {
-		if (grant_matches(existing, dev, path, uid)) {
+		if (grant_matches(existing, target, path, uid)) {
 			spin_unlock(&ugow_lock);
 			kfree(g);
 			return 0;
@@ -226,14 +299,14 @@ static int ugow_add_grant(dev_t dev, const char *path, kuid_t uid)
 	return 0;
 }
 
-static int ugow_remove_grant(dev_t dev, const char *path, kuid_t uid)
+static int ugow_remove_grant(ugow_target_t target, const char *path, kuid_t uid)
 {
 	struct ugow_grant *g;
-	u32 key = grant_key(dev, path, uid);
+	u32 key = grant_key(target, path, uid);
 
 	spin_lock(&ugow_lock);
 	hash_for_each_possible(ugow_grants, g, node, key) {
-		if (grant_matches(g, dev, path, uid)) {
+		if (grant_matches(g, target, path, uid)) {
 			hash_del_rcu(&g->node);
 			spin_unlock(&ugow_lock);
 			kfree_rcu(g, rcu);
@@ -273,6 +346,81 @@ static int ugow_dentry_path(struct dentry *dentry, char *buf, int buflen)
 }
 
 /* ------------------------------------------------------------------ */
+/* Helper: identify the drive behind a mount                          */
+/* ------------------------------------------------------------------ */
+
+/*
+ * Return the device @sb is enforced as: its drive's if it is a 9p mount of a
+ * Windows drive, else its own.  WSL passes the drive in the 9p aname, as in
+ * "drvfs;path=C:\;uid=1000;...".  For a drive, *folder is set to what follows
+ * the colon, which names a folder if only part of the drive is mounted.
+ */
+static dev_t ugow_sb_dev(struct super_block *sb, const char **folder)
+{
+	*folder = NULL;
+#if IS_BUILTIN(CONFIG_9P_FS)
+	if (sb->s_magic == V9FS_MAGIC) {
+		static const char prefix[] = "drvfs;path=";
+		const struct v9fs_session_info *v9ses = sb->s_fs_info;
+		const char *p = v9ses ? v9ses->aname : NULL;
+
+		if (p && !strncmp(p, prefix, sizeof(prefix) - 1)) {
+			p += sizeof(prefix) - 1;
+			if (isascii(p[0]) && isalpha(p[0]) && p[1] == ':' &&
+			    (!p[2] || strchr("\\/;", p[2]))) {
+				*folder = p + 2;
+				return MKDEV(UGOW_DRIVE_MAJOR, tolower(p[0]));
+			}
+		}
+	}
+#endif
+	return sb->s_dev;
+}
+
+/*
+ * Turn @path, relative to a mount of @folder, into one relative to the drive.
+ * @folder is in Windows form and ends at a ';' or at the end of the string.
+ */
+static int ugow_prepend_folder(char *path, int buflen, const char *folder)
+{
+	size_t plen, flen = 0, pos = 0;
+	const char *p;
+	char prev = 0;
+
+	/* Length with separators collapsed and none at the end. */
+	for (p = folder; *p && *p != ';'; p++) {
+		char c = *p == '\\' ? '/' : *p;
+
+		if (c != '/')
+			flen += prev == '/' ? 2 : 1;
+		prev = c;
+	}
+	if (!flen)
+		return 0;
+
+	/* The root of the mount is the folder itself, with no slash after. */
+	if (!strcmp(path, "/"))
+		path[0] = '\0';
+	plen = strlen(path) + 1;
+	if (flen + plen > buflen)
+		return -ENAMETOOLONG;
+	memmove(path + flen, path, plen);
+
+	prev = 0;
+	for (p = folder; *p && *p != ';'; p++) {
+		char c = *p == '\\' ? '/' : *p;
+
+		if (c != '/') {
+			if (prev == '/')
+				path[pos++] = '/';
+			path[pos++] = c;
+		}
+		prev = c;
+	}
+	return 0;
+}
+
+/* ------------------------------------------------------------------ */
 /* Core check                                                         */
 /* ------------------------------------------------------------------ */
 
@@ -292,14 +440,15 @@ static bool ugow_exempt(void)
  */
 static int ugow_gate(struct super_block *sb, struct dentry *dentry)
 {
+	const char *folder;
 	char *pathbuf;
-	dev_t dev;
+	ugow_target_t target;
 	int err, ret = -EACCES;
 
 	if (!sb || !dentry)
 		return 0;
-	dev = sb->s_dev;
-	if (!ugow_dev_enforced(dev))
+	target = ugow_task_target(ugow_sb_dev(sb, &folder));
+	if (!target)
 		return 0;
 	if (ugow_exempt())
 		return 0;
@@ -310,6 +459,8 @@ static int ugow_gate(struct super_block *sb, struct dentry *dentry)
 		return -ENOMEM;
 
 	err = ugow_dentry_path(dentry, pathbuf, UGOW_PATH_MAX);
+	if (!err && folder)
+		err = ugow_prepend_folder(pathbuf, UGOW_PATH_MAX, folder);
 	if (err) {
 		/*
 		 * Report why rather than folding every failure into -EACCES: a
@@ -321,7 +472,7 @@ static int ugow_gate(struct super_block *sb, struct dentry *dentry)
 		goto out;
 	}
 
-	if (ugow_check_wbit(dev, pathbuf, current_fsuid()))
+	if (ugow_check_wbit(target, pathbuf, current_fsuid()))
 		ret = 0;
 out:
 	__putname(pathbuf);
@@ -341,6 +492,7 @@ static int ugow_gate_parent(struct dentry *dentry)
 
 static int ugow_inode_permission(struct inode *inode, int mask)
 {
+	const char *folder;
 	struct dentry *dentry;
 	int ret;
 
@@ -349,7 +501,7 @@ static int ugow_inode_permission(struct inode *inode, int mask)
 	/* Nothing here may sleep during an RCU path walk. */
 	if (mask & MAY_NOT_BLOCK)
 		return -ECHILD;
-	if (!ugow_dev_enforced(inode->i_sb->s_dev))
+	if (!ugow_task_target(ugow_sb_dev(inode->i_sb, &folder)))
 		return 0;
 	if (ugow_exempt())
 		return 0;
@@ -512,10 +664,14 @@ static int ugow_inode_remove_acl(struct mnt_idmap *idmap,
 /*   revoke  -- write "uid major:minor path\n" to revoke              */
 /*   devices -- write "+major:minor" / "-major:minor"; read to list   */
 /*   grants  -- read to list all current grants                       */
+/*   features -- read to list behaviour userspace has to know about   */
 /*                                                                    */
 /* Paths are superblock-relative (userspace strips the mountpoint).    */
 /* Devices are major:minor rather than a packed number so the two      */
-/* sides never have to agree on a dev_t encoding.                     */
+/* sides never have to agree on a dev_t encoding.  A drive mounted     */
+/* over 9p is 4095:<ASCII code of its lower-case letter>, with paths   */
+/* relative to the root of the drive, and belongs to the PID namespace */
+/* it was written from; reads list only that namespace's drives.       */
 /* ------------------------------------------------------------------ */
 
 static struct dentry *ugow_dir;
@@ -523,6 +679,7 @@ static struct dentry *ugow_grant_file;
 static struct dentry *ugow_revoke_file;
 static struct dentry *ugow_list_file;
 static struct dentry *ugow_devices_file;
+static struct dentry *ugow_features_file;
 
 static char *ugow_copy_line(const char __user *buf, size_t count)
 {
@@ -583,8 +740,9 @@ static bool ugow_path_is_canonical(const char *path)
 	return true;
 }
 
-static int ugow_parse_dev(const char *s, dev_t *out)
+static int ugow_parse_dev(const char *s, ugow_target_t *out)
 {
+	dev_t dev;
 	char *colon;
 	unsigned int major, minor;
 	char tmp[32];
@@ -599,15 +757,17 @@ static int ugow_parse_dev(const char *s, dev_t *out)
 		return -EINVAL;
 	if (kstrtouint(colon + 1, 10, &minor))
 		return -EINVAL;
-	*out = MKDEV(major, minor);
-	if (!*out)
+	dev = MKDEV(major, minor);
+	if (!dev)
 		return -EINVAL;
+	*out = ugow_target(dev, task_active_pid_ns(current));
 	return 0;
 }
 
 /* Parse "uid major:minor path" out of a NUL-terminated line. */
-static int ugow_parse_grant(char *line, kuid_t *uid_out, dev_t *dev_out,
-			    char *path_out, size_t path_max)
+static int ugow_parse_grant(char *line, kuid_t *uid_out,
+			    ugow_target_t *target_out, char *path_out,
+			    size_t path_max)
 {
 	char *uid_tok, *dev_tok, *path_tok;
 	unsigned int uid_val;
@@ -630,7 +790,7 @@ static int ugow_parse_grant(char *line, kuid_t *uid_out, dev_t *dev_out,
 	if (!uid_valid(*uid_out))
 		return -EINVAL;
 
-	err = ugow_parse_dev(dev_tok, dev_out);
+	err = ugow_parse_dev(dev_tok, target_out);
 	if (err)
 		return err;
 
@@ -646,8 +806,8 @@ static ssize_t ugow_grant_common(const char __user *buf, size_t count,
 				 bool add)
 {
 	char *line, *path;
+	ugow_target_t target;
 	kuid_t uid;
-	dev_t dev;
 	int err;
 
 	if (!capable(CAP_SYS_ADMIN))
@@ -663,12 +823,12 @@ static ssize_t ugow_grant_common(const char __user *buf, size_t count,
 		return -ENOMEM;
 	}
 
-	err = ugow_parse_grant(line, &uid, &dev, path, UGOW_PATH_MAX);
+	err = ugow_parse_grant(line, &uid, &target, path, UGOW_PATH_MAX);
 	if (err)
 		goto out;
 
-	err = add ? ugow_add_grant(dev, path, uid)
-		  : ugow_remove_grant(dev, path, uid);
+	err = add ? ugow_add_grant(target, path, uid)
+		  : ugow_remove_grant(target, path, uid);
 	if (!err)
 		err = count;
 out:
@@ -692,8 +852,8 @@ static ssize_t ugow_revoke_write(struct file *file, const char __user *buf,
 static ssize_t ugow_devices_write(struct file *file, const char __user *buf,
 				  size_t count, loff_t *ppos)
 {
+	ugow_target_t target;
 	char *line;
-	dev_t dev;
 	int err;
 	bool add;
 
@@ -713,11 +873,11 @@ static ssize_t ugow_devices_write(struct file *file, const char __user *buf,
 		goto out;
 	}
 
-	err = ugow_parse_dev(line + 1, &dev);
+	err = ugow_parse_dev(line + 1, &target);
 	if (err)
 		goto out;
 
-	err = add ? ugow_dev_add(dev) : ugow_dev_del(dev);
+	err = add ? ugow_dev_add(target) : ugow_dev_del(target);
 	if (!err)
 		err = count;
 out:
@@ -731,9 +891,13 @@ static int ugow_grants_show(struct seq_file *s, void *v)
 	int bkt;
 
 	rcu_read_lock();
-	hash_for_each_rcu(ugow_grants, bkt, g, node)
-		seq_printf(s, "%u\t%u:%u\t%s\n", __kuid_val(g->uid),
-			   MAJOR(g->dev), MINOR(g->dev), g->path);
+	hash_for_each_rcu(ugow_grants, bkt, g, node) {
+		dev_t dev = ugow_target_dev(g->target);
+
+		if (ugow_target_visible(g->target))
+			seq_printf(s, "%u\t%u:%u\t%s\n", __kuid_val(g->uid),
+				   MAJOR(dev), MINOR(dev), g->path);
+	}
 	rcu_read_unlock();
 	return 0;
 }
@@ -748,9 +912,10 @@ static int ugow_devices_show(struct seq_file *s, void *v)
 	int i;
 
 	for (i = 0; i < UGOW_MAX_DEVS; i++) {
-		dev_t dev = READ_ONCE(ugow_devs[i]);
+		ugow_target_t target = READ_ONCE(ugow_devs[i]);
+		dev_t dev = ugow_target_dev(target);
 
-		if (dev)
+		if (dev && ugow_target_visible(target))
 			seq_printf(s, "%u:%u\n", MAJOR(dev), MINOR(dev));
 	}
 	return 0;
@@ -760,6 +925,26 @@ static int ugow_devices_open(struct inode *inode, struct file *file)
 {
 	return single_open(file, ugow_devices_show, NULL);
 }
+
+static int ugow_features_show(struct seq_file *s, void *v)
+{
+	/* 9p mounts of a drive are known by its letter; see ugow_sb_dev(). */
+	if (IS_BUILTIN(CONFIG_9P_FS))
+		seq_puts(s, "drive-letters\n");
+	return 0;
+}
+
+static int ugow_features_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, ugow_features_show, NULL);
+}
+
+static const struct file_operations ugow_features_fops = {
+	.open    = ugow_features_open,
+	.read    = seq_read,
+	.llseek  = seq_lseek,
+	.release = single_release,
+};
 
 static const struct file_operations ugow_grant_fops = {
 	.write = ugow_grant_write,
@@ -810,6 +995,7 @@ static struct security_hook_list ugow_hooks[] __ro_after_init = {
 
 static void __init ugow_remove_securityfs(void)
 {
+	securityfs_remove(ugow_features_file);
 	securityfs_remove(ugow_devices_file);
 	securityfs_remove(ugow_list_file);
 	securityfs_remove(ugow_revoke_file);
@@ -842,6 +1028,11 @@ static int __init ugow_securityfs_init(void)
 						   NULL, &ugow_devices_fops);
 	if (IS_ERR(ugow_devices_file))
 		return PTR_ERR(ugow_devices_file);
+
+	ugow_features_file = securityfs_create_file("features", 0400, ugow_dir,
+						    NULL, &ugow_features_fops);
+	if (IS_ERR(ugow_features_file))
+		return PTR_ERR(ugow_features_file);
 
 	return 0;
 }

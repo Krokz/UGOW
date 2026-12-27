@@ -5,7 +5,7 @@ import threading
 import pytest
 import permstore as permstore_mod
 from shim import PermStore
-from permstore import _WBIT_CACHE_MAX, normalize_path
+from permstore import _WBIT_CACHE_MAX, drive_dev, drive_of_dev, normalize_path
 
 
 class TestGrantRevoke:
@@ -264,3 +264,36 @@ class TestCleanupAcl:
         monkeypatch.setattr(permstore_mod.subprocess, "run", run)
         with pytest.raises(permstore_mod.AclMirrorUnavailable, match="access denied"):
             store.cleanup_acl()
+
+
+class TestDriveOfDev:
+    """Mount lines as WSL 3.0 writes them."""
+
+    LINES = (
+        "85 1 8:32 / / rw,relatime - ext4 /dev/sdc rw,discard\n"
+        "135 85 0:70 / /mnt/c rw,noatime - 9p C:\\134 rw,aname=drvfs;path=C:\\;"
+        "uid=1000;gid=1000;metadata;symlinkroot=/mnt/,cache=0x5,access=client,"
+        "msize=65536,trans=fd,rfd=6,wfd=6\n"
+        "136 85 0:71 / /mnt/d rw,noatime - 9p D:\\134 rw,aname=drvfs;path=D:\\;"
+        "uid=1000;gid=1000,trans=fd\n"
+        "140 85 0:75 / /run/c2 rw - 9p c: rw,aname=drvfs;path=c:,trans=fd\n"
+        "141 85 0:76 / /data rw - 9p x rw,aname=drvfs;path=C:\\My\\\\data dir\\;"
+        "metadata,trans=fd\n"
+        "142 85 0:77 / /srv rw - 9p x rw,aname=drvfs;path=\\\\srv\\c$;uid=0\n"
+        "143 85 0:78 / /other rw - 9p share rw,trans=virtio\n"
+        "144 85 0:79 / /mnt/e rw - virtiofs drvfse rw\n"
+    )
+
+    @pytest.mark.parametrize("minor,want", [
+        (70, ("c", "")), (71, ("d", "")), (75, ("c", "")),
+        (76, ("c", "/My/data dir")),
+        (77, None), (78, None), (79, None), (99, None),
+    ])
+    def test_recognises_drives(self, monkeypatch, tmp_path, minor, want):
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(self.LINES)
+        monkeypatch.setattr(permstore_mod, "MOUNTINFO", str(mountinfo))
+        assert drive_of_dev(os.makedev(0, minor)) == want
+
+    def test_letter_case_does_not_matter(self):
+        assert drive_dev("C") == drive_dev("c") == 4095 << 20 | 0x63

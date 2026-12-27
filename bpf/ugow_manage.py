@@ -25,10 +25,12 @@ for _p in [os.path.join(os.path.dirname(__file__), ".."), "/opt/ugow/lib"]:
         break
 from permstore import (  # noqa: E402
     DEFAULT_DB_PATH,
+    DRIVE_MAJOR,
     DRIVES_FILE,
     PermStore,
+    backend_dev,
+    drive_dev,
     is_mounted_drive,
-    kernel_dev,
     on_root_fs,
     read_drives,
     write_drives,
@@ -42,6 +44,7 @@ _BPF_SEARCH = [
 ]
 BPF_OBJ = next((p for p in _BPF_SEARCH if os.path.isfile(p)), _BPF_SEARCH[0])
 PIN_PATH = "/sys/fs/bpf/ugow"
+KERNEL_BTF = "/sys/kernel/btf/vmlinux"
 
 def _letter_of(mount_path):
     return os.path.basename(os.path.normpath(mount_path)).lower()
@@ -53,14 +56,14 @@ def run(cmd, check=True):
 
 
 def stat_path(path):
-    """Return (inode, kernel dev_t) for a filesystem path.
+    """Return (inode, device) for a filesystem path, as the BPF program sees it.
 
-    The device is converted to the kernel's internal encoding, which is what
-    the BPF program reads out of super_block->s_dev -- stat()'s st_dev uses a
-    different layout. See permstore.kernel_dev().
+    The device is the drive's for a 9p mount of a Windows drive, and otherwise
+    super_block->s_dev, whose layout differs from stat()'s st_dev. See
+    permstore.backend_dev().
     """
     st = os.stat(path)
-    return st.st_ino, kernel_dev(st.st_dev)
+    return st.st_ino, backend_dev(st.st_dev)
 
 
 def dev_major_minor(dev):
@@ -82,12 +85,15 @@ def grant_key_hex(ino, dev, uid):
     return " ".join(f"0x{b:02x}" for b in raw)
 
 
+def _u32_hex(value):
+    return " ".join(f"0x{b:02x}" for b in struct.pack("=I", value))
+
+
 def map_update(map_path, key_hex, value_hex="0x01"):
     r = run([
         "bpftool", "map", "update", "pinned", map_path,
         "key", "hex"] + key_hex.split() + [
-        "value", "hex", value_hex,
-    ], check=False)
+        "value", "hex"] + value_hex.split(), check=False)
     if r.returncode != 0:
         log.error("bpftool map update failed (rc=%d): %s",
                   r.returncode, r.stderr.strip())
@@ -134,14 +140,22 @@ def _ensure_bpffs():
     log.info("Mounted bpffs at /sys/fs/bpf")
 
 
+def _set_home_distro():
+    """Tell the programs, which see every distro's tasks, which are ours."""
+    home = os.stat("/proc/self/ns/pid").st_ino
+    map_update(f"{PIN_PATH}/home_pidns", _u32_hex(0), _u32_hex(home))
+
+
 def cmd_load(args):
     """Load the BPF program and pin maps."""
     _ensure_bpffs()
 
     maps_pinned = all(
-        os.path.exists(f"{PIN_PATH}/{m}") for m in ("target_devs", "grants")
+        os.path.exists(f"{PIN_PATH}/{m}")
+        for m in ("target_devs", "grants", "home_pidns")
     )
     if maps_pinned:
+        _set_home_distro()
         log.info("BPF programs already pinned at %s", PIN_PATH)
         return
 
@@ -158,6 +172,11 @@ def cmd_load(args):
     ], check=False)
     if r.returncode != 0:
         log.error("Failed to load/attach BPF program: %s", r.stderr.strip())
+        run(["rm", "-rf", PIN_PATH], check=False)
+        sys.exit(1)
+    try:
+        _set_home_distro()
+    except subprocess.CalledProcessError:
         run(["rm", "-rf", PIN_PATH], check=False)
         sys.exit(1)
     log.info("BPF LSM programs loaded, pinned, and attached at %s", PIN_PATH)
@@ -179,13 +198,26 @@ def cmd_unload(args):
     log.info("BPF programs unpinned from %s", PIN_PATH)
 
 
-def _dev_key_hex(dev):
-    return " ".join(f"0x{b:02x}" for b in struct.pack("=I", dev))
+def _kernel_has_9p():
+    """True if the BPF programs can read a 9p mount's options.
+
+    They need the type information of the 9p driver, which WSL's kernels have
+    built in. On a kernel without it they cannot tell which drive a mount is,
+    and would leave every 9p drive unenforced.
+    """
+    try:
+        with open(KERNEL_BTF, "rb") as f:
+            return b"\0v9fs_session_info\0" in f.read()
+    except OSError:
+        return False
 
 
 def _add_device(path):
     _, dev = stat_path(path)
-    map_update(f"{PIN_PATH}/target_devs", _dev_key_hex(dev))
+    if dev_major_minor(dev)[0] == DRIVE_MAJOR and not _kernel_has_9p():
+        raise OSError("this kernel does not have the 9p driver built in, so "
+                      "UGOW cannot recognise the drive")
+    map_update(f"{PIN_PATH}/target_devs", _u32_hex(dev))
     major, minor = dev_major_minor(dev)
     log.info("Added target device %d:%d (%s)", major, minor, path)
 
@@ -197,23 +229,30 @@ def cmd_add_device(args):
         log.error("%s is not a mounted drive; enforcing on it would lock "
                   "non-root users out of the root filesystem", path)
         sys.exit(1)
-    _add_device(path)
+    try:
+        _add_device(path)
+    except OSError as e:
+        log.error("Could not enforce %s: %s", path, e)
+        sys.exit(1)
     write_drives((read_drives() or []) + [_letter_of(path)])
 
 
 def cmd_remove_device(args):
     """Remove a mount's device from enforcement."""
     path = os.path.abspath(args.mount_path)
+    letter = _letter_of(path)
+    if len(letter) == 1:
+        # Registered even while nothing is mounted at the path.
+        map_delete(f"{PIN_PATH}/target_devs", _u32_hex(drive_dev(letter)))
     try:
         _, dev = stat_path(path)
     except OSError as e:
         # An unplugged drive must still be removable from the recorded set.
         log.warning("No device to remove for %s: %s", path, e)
     else:
-        map_delete(f"{PIN_PATH}/target_devs", _dev_key_hex(dev))
+        map_delete(f"{PIN_PATH}/target_devs", _u32_hex(dev))
         major, minor = dev_major_minor(dev)
         log.info("Removed target device %d:%d (%s)", major, minor, path)
-    letter = _letter_of(path)
     write_drives([l for l in read_drives() or [] if l != letter])
 
 
@@ -227,11 +266,14 @@ def cmd_restore_devices(args):
     for letter in letters:
         path = f"/mnt/{letter}"
         if not is_mounted_drive(path):
-            # Unplugged or not mounted yet. There is nothing to enforce, and
-            # failing here would stop the unit before it syncs the grants of
-            # the drives that are present.
-            log.warning("%s is not mounted; run 'ugow mount %s' once it is",
-                        path, letter)
+            # Unplugged or not mounted yet. Failing here would stop the unit
+            # before it syncs the grants of the drives that are present.
+            # Enforce on the letter, which covers a mount made later, there or
+            # elsewhere; its grants need the drive present to be loaded.
+            map_update(f"{PIN_PATH}/target_devs",
+                       _u32_hex(drive_dev(letter)))
+            log.warning("%s is not mounted; run 'ugow mount %s' once it is, "
+                        "to load its grants", path, letter)
             continue
         try:
             _add_device(path)
