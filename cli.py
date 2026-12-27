@@ -40,7 +40,8 @@ from permstore import (  # noqa: E402
 )
 
 BPF_PIN = "/sys/fs/bpf/ugow"
-KMOD_SECURITYFS = "/sys/kernel/security/ugow"
+SECURITYFS = "/sys/kernel/security"
+KMOD_SECURITYFS = f"{SECURITYFS}/ugow"
 UGOW_MANAGE = "/opt/ugow/lib/ugow_manage.py"
 UGOW_PYTHON = "/opt/ugow/venv/bin/python"
 
@@ -51,6 +52,14 @@ UGOW_PYTHON = "/opt/ugow/venv/bin/python"
 
 def _bpf_active():
     return os.path.exists(f"{BPF_PIN}/grants")
+
+
+def _ensure_securityfs():
+    """Mount securityfs if nothing has. WSL's systemd does not, and the kmod's
+    control files are only visible through it."""
+    if os.path.isdir(SECURITYFS) and not os.path.ismount(SECURITYFS):
+        subprocess.run(["mount", "-t", "securityfs", "securityfs", SECURITYFS],
+                       capture_output=True)
 
 
 def _kmod_active():
@@ -510,6 +519,7 @@ def cmd_status(args):
 
 def cmd_sync(args):
     require_root("sync")
+    _ensure_securityfs()
     store = PermStore(db_path=args.db, mirror_acl=False)
     grants = store.list_grants()
 

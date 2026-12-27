@@ -174,7 +174,7 @@ Because BPF grants are inode-keyed, this makes `ugow allow` on a nonexistent pat
 
 ## Boot-Time Replay
 
-Grants in the BPF map and the kmod's hash table live in kernel memory and are lost on every `wsl --shutdown`. `ugow-sync.service` is installed and enabled by default, is conditional on either backend's control file existing, and runs `ugow sync` to replay the SQLite store at boot.
+Grants in the BPF map and the kmod's hash table live in kernel memory and are lost on every `wsl --shutdown`. `ugow-sync.service` is installed and enabled by default and runs `ugow sync` to replay the SQLite store at boot, which does nothing if no kernel backend is active.
 
 Drives need replaying too: BPF pins live in a tmpfs and device numbers are reassigned on each restart, so managed drive letters are recorded in `/var/lib/ugow/drives` and `ugow-bpf.service` runs `ugow_manage.py restore-devices` before syncing grants; in kmod mode, `ugow sync` re-registers them itself. Drives that are not mounted are skipped. Without it, drives other than C: would come back unenforced while still carrying the permissions `ugow allow` widened for them.
 

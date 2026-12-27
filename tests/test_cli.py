@@ -608,6 +608,7 @@ class TestKmodDrives:
         for name in ("grant", "revoke", "grants", "devices"):
             (fs / name).write_text("")
         monkeypatch.setattr("os.getuid", lambda: 0)
+        monkeypatch.setattr("cli.SECURITYFS", str(tmp_path / "absent"))
         monkeypatch.setattr("cli.KMOD_SECURITYFS", str(fs))
         monkeypatch.setattr("cli._bpf_active", lambda: False)
         monkeypatch.setattr("cli._fuse_installed", lambda: False)
@@ -671,6 +672,20 @@ class TestKmodDrives:
         cmd_sync(self._args(tmp_path))
         assert (kmod / "devices").read_text() == ""
         assert (kmod / "grant").read_text().startswith("1000 ")
+
+    @pytest.mark.parametrize("mounted", [True, False])
+    def test_sync_mounts_securityfs_if_nothing_has(self, kmod, monkeypatch,
+                                                   tmp_path, mounted):
+        """WSL's systemd leaves it out, which would hide the kmod at boot."""
+        from cli import cmd_sync
+
+        calls = []
+        monkeypatch.setattr("cli.SECURITYFS", str(tmp_path))
+        monkeypatch.setattr("os.path.ismount", lambda p: mounted)
+        monkeypatch.setattr("cli.subprocess.run", lambda cmd, **kw: calls.append(cmd))
+        cmd_sync(self._args(tmp_path))
+        expected = ["mount", "-t", "securityfs", "securityfs", str(tmp_path)]
+        assert calls == ([] if mounted else [expected])
 
     def test_revoke_works_once_the_path_is_gone(self, kmod, tmp_path):
         from cli import _kmod_key, _kmod_write

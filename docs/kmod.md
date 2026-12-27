@@ -185,7 +185,7 @@ The hooks are armed at LSM init, and the securityfs interface is created later f
 
 ## Persistence Across Reboots
 
-The grant table lives in kernel memory and is lost on every `wsl --shutdown`. `ugow-sync.service` -- installed and enabled by default by `setup.sh`, and conditional on `/sys/kernel/security/ugow/grant` existing -- runs `ugow sync` at boot to replay the SQLite store. It also re-registers the drives recorded in `/var/lib/ugow/drives` by `ugow mount` and `ugow allow`.
+The grant table lives in kernel memory and is lost on every `wsl --shutdown`. `ugow-sync.service` -- installed and enabled by default by `setup.sh` -- runs `ugow sync` at boot to replay the SQLite store, mounting securityfs first because WSL's systemd does not. It also re-registers the drives recorded in `/var/lib/ugow/drives` by `ugow mount` and `ugow allow`.
 
 ## Overhead and correctness vs BPF
 

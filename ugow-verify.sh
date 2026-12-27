@@ -85,6 +85,11 @@ fi
 
 # ── Backend detection ─────────────────────────────────────────────────────
 
+# WSL's systemd does not mount securityfs, which holds the active LSM list and
+# the kmod's control files.
+mountpoint -q /sys/kernel/security \
+  || mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
+
 MODE=
 BACKENDS=()
 if systemctl is-active --quiet "wsl-fuse-shim@$DRIVE.service"; then
@@ -291,8 +296,10 @@ check_backend() {
   bpf)
     if [[ ,$lsm, == *,bpf,* ]]; then pass "bpf is an active LSM"; else fail "bpf is not in the active LSM list; hooks load but never run"; fi
     local loaded expected
-    loaded=$(bpftool prog show -j 2>/dev/null \
-      | python3 -c 'import json,sys; print(sum(p.get("name","").startswith("ugow_") for p in json.load(sys.stdin)))')
+    # Count this distro's pins, not the programs in the kernel: all WSL distros
+    # share one, so another distro's UGOW would be counted too. A pin exists
+    # only while its program is loaded and attached.
+    loaded=$(find /sys/fs/bpf/ugow -name 'ugow_*' | wc -l)
     if [[ -f $SCRIPT_DIR/bpf/ugow.bpf.c ]]; then
       expected=$(grep -c 'SEC("lsm/' "$SCRIPT_DIR/bpf/ugow.bpf.c")
       if [[ $loaded == "$expected" ]]; then pass "all $loaded BPF programs are loaded"; else fail "$loaded of $expected BPF programs are loaded"; fi
