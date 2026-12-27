@@ -154,7 +154,7 @@ sudo ugow mount <drive>
 |----------|-------------|
 | `drive` | Drive letter (e.g. `d`, `e`, `f`) |
 
-In FUSE mode, this starts a systemd unit for the drive. In BPF mode, this registers the device in the BPF target map and records the drive letter in `/var/lib/ugow/drives`, so it is re-registered at the next boot -- device numbers are reassigned on every WSL restart, and a drive left out would come back unenforced. In kmod mode it does the same through securityfs. Both refuse if no drive is mounted at `/mnt/<drive>`. BPF mode then reloads the grant map from SQLite, like `ugow sync`: grants are keyed by inode, which can change when a drive is remounted. If that reload fails, the command exits non-zero -- the drive is enforced, but its grants may be refused until `ugow sync` succeeds.
+In FUSE mode, this starts a systemd unit for the drive. In BPF mode, this registers the device in the BPF target map and records the drive letter in `/var/lib/ugow/drives`, so it is re-registered at the next boot -- the map is lost on every WSL restart, and a drive left out would come back unenforced. Enforcement covers every 9p mount of the drive, not only `/mnt/<drive>`; see [the BPF notes](bpf.md#every-mount-of-a-drive-counts-as-the-drive). In kmod mode it does the same through securityfs. Both refuse if no drive is mounted at `/mnt/<drive>`. BPF mode then reloads the grant map from SQLite, like `ugow sync`: grants are keyed by inode, which can change when a drive is remounted. If that reload fails, the command exits non-zero -- the drive is enforced, but its grants may be refused until `ugow sync` succeeds.
 
 ```bash
 sudo ugow mount d

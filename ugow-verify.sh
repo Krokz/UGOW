@@ -232,6 +232,7 @@ revoke() {
 
 cleanup() {
   local g
+  if [[ -n ${SECOND:-} ]]; then umount "$SECOND" && rmdir "$SECOND"; fi
   [[ $KEEP == 1 ]] && return
   # Revoke before deleting: BPF grants are keyed by inode and need the path.
   for g in "${GRANTS[@]}"; do "$UGOW" deny "$TEST_UID" "$g" >/dev/null 2>&1; done
@@ -320,7 +321,7 @@ check_backend() {
   kmod)
     if [[ ,$lsm, == *,ugow,* ]]; then pass "ugow is an active LSM"; else fail "ugow is not in the active LSM list"; fi
     local f missing=()
-    for f in grant revoke grants devices; do
+    for f in grant revoke grants devices features; do
       [[ -e /sys/kernel/security/ugow/$f ]] || missing+=("$f")
     done
     if [[ ${#missing[@]} -eq 0 ]]; then pass "securityfs interface is complete"; else fail "securityfs is missing: ${missing[*]}"; fi
@@ -398,6 +399,8 @@ run_all() {
     expect EACCES "denial still applies after sync" write "$L/f-write"
   fi
 
+  second_mount "$W" "$L"
+
   section "Revocation"
   revoke "$W"
   expect EACCES "revoking the grant takes effect" write "$W/f-write"
@@ -412,6 +415,26 @@ run_all() {
   mkdirs "$M"
   expect EACCES "revoking after a rename: no access under the new name" create "$M-away/f"
   expect EACCES "revoking after a rename: no access to a new folder under the old name" create "$M/f"
+}
+
+# Mounting the drive again must not get around enforcement. In FUSE mode it
+# does: only what goes through the shim is gated.
+second_mount() {
+  [[ $MODE == fuse ]] && return
+  local W=$1 L=$2 at
+  section "Second mount of the drive"
+  at=$(mktemp -d /run/ugow-verify.XXXXXX) && chmod 0755 "$at" \
+    || { fail "could not make a mount point"; return; }
+  if mount -t drvfs "${DRIVE^^}:" "$at" -o metadata; then
+    SECOND=$at
+    info "device $(stat -c %d "$at"), $MNT is $(stat -c %d "$MNT")"
+    expect OK     "a grant applies there too" create "$at${W#"$MNT"}/second"
+    expect EACCES "an ungranted write is denied there too" create "$at${L#"$MNT"}/second"
+    umount "$at" && SECOND=
+  else
+    skip "could not mount ${DRIVE^^}: a second time"
+  fi
+  [[ -n ${SECOND:-} ]] || rmdir "$at"
 }
 
 mode_specific() {
@@ -450,7 +473,12 @@ mode_specific() {
   kmod)
     section "kmod interface"
     local dev rel
-    dev=$(python3 -c 'import os,sys; d=os.stat(sys.argv[1]).st_dev; print(f"{os.major(d)}:{os.minor(d)}")' "$MNT")
+    if grep -qx drive-letters /sys/kernel/security/ugow/features 2>/dev/null \
+       && findmnt -no OPTIONS "$MNT" | grep -q 'aname=drvfs;path=[A-Za-z]:'; then
+      dev=4095:$(printf '%d' "'$DRIVE")
+    else
+      dev=$(python3 -c 'import os,sys; d=os.stat(sys.argv[1]).st_dev; print(f"{os.major(d)}:{os.minor(d)}")' "$MNT")
+    fi
     rel=${W#"$MNT"}
     if grep -qx "$dev" /sys/kernel/security/ugow/devices; then pass "device $dev is registered"; else fail "device $dev is not in the devices list"; fi
     if grep -qxF "$TEST_UID"$'\t'"$dev"$'\t'"$rel" /sys/kernel/security/ugow/grants; then

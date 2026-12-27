@@ -115,9 +115,17 @@ The hooks read `cred->fsuid` from the current task rather than the real UID retu
 
 Only mounts registered via `ugow mount` trigger enforcement. This prevents accidental lockouts on system filesystems.
 
-Registered drive letters are recorded in `/var/lib/ugow/drives`. BPF pins live in a tmpfs and device numbers are reassigned on every `wsl --shutdown`, so `ugow-bpf.service` runs `ugow_manage.py restore-devices` at boot to re-register every recorded drive -- not just C:. A drive that came back unregistered would be unenforced while still carrying the widened permissions `ugow allow` gave it, so `restore-devices` fails loudly if a mounted drive cannot be re-registered.
+Registered drive letters are recorded in `/var/lib/ugow/drives`. BPF pins and maps are lost on every `wsl --shutdown`, so `ugow-bpf.service` runs `ugow_manage.py restore-devices` at boot to re-register every recorded drive -- not just C:. A drive that came back unregistered would be unenforced while still carrying the widened permissions `ugow allow` gave it, so `restore-devices` fails loudly if a mounted drive cannot be re-registered.
 
-A recorded drive that is not mounted at boot, such as an unplugged USB drive, is skipped with a warning; run `ugow mount <letter>` once it is mounted. UGOW never registers a mount point without a drive on it: that is a plain directory on the root filesystem, and enforcing on its device would stop every non-root user from writing anywhere in the distro.
+A recorded drive that is not mounted at boot, such as an unplugged USB drive, is registered by its letter, so any later 9p mount of it is enforced, but its grants cannot be loaded; run `ugow mount <letter>` once it is mounted. UGOW never registers a mount point without a drive on it: that is a plain directory on the root filesystem, and enforcing on its device would stop every non-root user from writing anywhere in the distro.
+
+### Every mount of a drive counts as the drive
+
+A drive can be mounted more than once, and each 9p mount gets a device number of its own. WSL does this itself: terminals started as administrator run in a separate mount namespace with their own mount of each drive. The hooks therefore read the drive letter from the mount's options (`aname=drvfs;path=C:\;...`) and use `4095:<letter>` in place of the device number, in `target_devs` and in grant keys alike. Managing C: enforces on every mount of it, wherever it is mounted and even if only a folder of it is, and grants on C: apply through all of them.
+
+- **Only within the distro.** All WSL distros share one kernel. A drive letter is enforced for processes in the distro that runs UGOW and in its containers, not for other distros.
+- **Not recognised: virtiofs and UNC paths.** With `virtiofs=true` in `.wslconfig`, or for a drive reached as `\\localhost\C$`, the mount does not name the drive. Such mounts still go by device number, so a second one with its own device number is **not** enforced. Mounting takes root either way.
+- **Grant on a folder, not above it.** Through a mount of `C:\Users` the kernel cannot see `C:\` itself, so in BPF mode a grant on all of C: does not apply there. A grant on `C:\Users` or below does.
 
 ### Cross-device rename protection
 

@@ -645,6 +645,36 @@ class TestKmodDrives:
         assert (kmod / "devices").read_text() == "-0:52\n"
         assert read_drives() == []
 
+    @pytest.mark.parametrize("folder,rel", [("", "/docker"),
+                                            ("Users\\\\me\\\\", "/Users/me/docker")])
+    def test_paths_are_relative_to_the_drive(self, kmod, monkeypatch, tmp_path,
+                                             folder, rel):
+        """However much of the drive is mounted, and wherever."""
+        from cli import _kmod_key
+
+        dev = tmp_path.stat().st_dev
+        mountinfo = tmp_path / "mountinfo"
+        mountinfo.write_text(
+            f"1 0 {os.major(dev)}:{os.minor(dev)} / /run/c2 rw - 9p x "
+            f"rw,aname=drvfs;path=C:\\{folder};metadata,trans=fd\n")
+        monkeypatch.setattr("permstore.MOUNTINFO", str(mountinfo))
+        monkeypatch.setattr("cli._mount_point", lambda p: str(tmp_path))
+        (tmp_path / "docker").mkdir()
+
+        own = f"{os.major(dev)}:{os.minor(dev)}"
+        assert _kmod_key(str(tmp_path / "docker")) == (own, "/docker")
+        (kmod / "features").write_text("drive-letters\n")
+        assert _kmod_key(str(tmp_path / "docker")) == ("4095:99", rel)
+
+    def test_sync_enforces_a_missing_drive_by_letter(self, kmod, monkeypatch, tmp_path):
+        from cli import cmd_sync, write_drives
+
+        monkeypatch.setattr("cli.is_mounted_drive", lambda p: False)
+        (kmod / "features").write_text("drive-letters\n")
+        write_drives(["d"])
+        cmd_sync(self._args(tmp_path))
+        assert (kmod / "devices").read_text() == "+4095:100\n"
+
     def test_grant_on_the_root_filesystem_is_refused(self, kmod, monkeypatch, tmp_path):
         from cli import cmd_allow
 

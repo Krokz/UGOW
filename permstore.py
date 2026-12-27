@@ -6,6 +6,7 @@ Shared by the CLI, FUSE shim, and BPF manager. Has no dependency on fusepy.
 """
 
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -69,6 +70,55 @@ def kernel_dev(st_dev):
     st_dev matches nothing and enforcement silently stops applying.
     """
     return (os.major(st_dev) << 20) | os.minor(st_dev)
+
+
+# A Windows drive can be mounted more than once, and every 9p mount gets a
+# device number of its own. The kernel backends therefore identify a 9p mount
+# of a drive as MKDEV(4095, letter), a number no real device uses, so that
+# enforcement and grants cover all mounts of it. bpf/ugow.h and
+# kmod/ugow_lsm.c derive the same number; keep them in step.
+DRIVE_MAJOR = 4095
+
+MOUNTINFO = "/proc/self/mountinfo"
+
+_DRIVE_ANAME = re.compile(r"(?:^|,)aname=drvfs;path=([A-Za-z]):([^;,]*)")
+
+
+def drive_dev(letter):
+    """Device number the kernel backends enforce drive *letter* under."""
+    return (DRIVE_MAJOR << 20) | ord(letter.lower())
+
+
+def drive_of_dev(st_dev):
+    """Return (letter, folder) if a stat() device is a 9p mount of a drive.
+
+    *folder* is what part of the drive is mounted: "" for all of it, "/Users"
+    for a mount of C:\\Users. Returns None for any other filesystem. That
+    includes virtiofs, whose mounts do not say which drive they are.
+    """
+    want = f"{os.major(st_dev)}:{os.minor(st_dev)}"
+    # Mount options hold whatever bytes the mount was given.
+    with open(MOUNTINFO, errors="surrogateescape") as f:
+        for line in f:
+            mount, _, fs = line.rstrip("\n").partition(" - ")
+            if mount.split(" ")[2] != want:
+                continue
+            fstype, _, options = fs.split(" ", 2)
+            found = _DRIVE_ANAME.search(options) if fstype == "9p" else None
+            if not found:
+                return None
+            letter, path = found.groups()
+            if path and path[0] not in "\\/":
+                return None
+            parts = [p for p in path.replace("\\", "/").split("/") if p]
+            return letter.lower(), "".join("/" + p for p in parts)
+    return None
+
+
+def backend_dev(st_dev):
+    """Device number the kernel backends know a stat() device by."""
+    drive = drive_of_dev(st_dev)
+    return drive_dev(drive[0]) if drive else kernel_dev(st_dev)
 
 
 def read_drives():
