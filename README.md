@@ -208,7 +208,7 @@ The container (UID 9500) will be able to write under `/data` only if you granted
 Each drive gets its own isolated FUSE instance via a systemd template unit (`wsl-fuse-shim@<letter>.service`):
 
 ```
- /mnt/.<letter>-backing   <-- raw DrvFs, mounted metadata,umask=077,nosuid,nodev
+ /mnt/.ugow/<letter>      <-- raw DrvFs, mounted metadata,nosuid,nodev; /mnt/.ugow is root-only
           |
       FUSE shim            <-- UGOWShim (permission checks, W-bit enforcement)
           |

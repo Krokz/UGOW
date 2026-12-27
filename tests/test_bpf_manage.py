@@ -160,3 +160,13 @@ class TestRestoreModes:
             ugow_manage.cmd_restore_modes(args())
         assert exc.value.code == 1
         assert len(store.list_dac_modes()) == 1
+
+
+def test_unload_only_removes_its_own_pins(monkeypatch, tmp_path):
+    """All WSL distros share one kernel, so programs found by name may belong
+    to another distro's UGOW."""
+    calls = []
+    monkeypatch.setattr(ugow_manage, "PIN_PATH", str(tmp_path))
+    monkeypatch.setattr(ugow_manage, "run", lambda cmd, check=True: calls.append(cmd))
+    ugow_manage.cmd_unload(types.SimpleNamespace())
+    assert calls == [["rm", "-rf", str(tmp_path)]]

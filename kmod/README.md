@@ -188,10 +188,8 @@ sudo systemctl enable ugow-sync.service
 ```
 
 This runs `ugow sync` on every boot, replaying all SQLite grants into whichever
-kernel backend is present -- it activates when either the kmod's or the BPF
-backend's control file exists
-(`ConditionPathExists=|/sys/kernel/security/ugow/grant`,
-`ConditionPathExists=|/sys/fs/bpf/ugow/grants`). It also
+kernel backend is present, and does nothing if there is none. WSL's systemd does
+not mount securityfs, so `ugow sync` mounts it first if needed. It also
 re-registers the drives recorded by `ugow mount` and `ugow allow`. Grants whose
 path is missing or whose drive is not mounted are skipped and reported; they
 apply the next time `sync` runs.

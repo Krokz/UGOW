@@ -164,21 +164,16 @@ def cmd_load(args):
 
 
 def cmd_unload(args):
-    """Detach LSM hooks, then unpin BPF programs."""
+    """Unpin the BPF programs, which detaches their LSM hooks.
+
+    `load` pins the link autoattach made for each program. The pin holds the
+    only reference, so removing it detaches and frees the program. Programs are
+    not looked up by name: all WSL distros share one kernel, so another
+    distro's UGOW would match as well.
+    """
     if not os.path.exists(PIN_PATH):
         log.info("Nothing pinned at %s", PIN_PATH)
         return
-
-    r = run(["bpftool", "prog", "list", "-j"], check=False)
-    if r.returncode == 0:
-        progs = json.loads(r.stdout)
-        for p in progs:
-            if p.get("name", "").startswith("ugow_"):
-                prog_id = p["id"]
-                run([
-                    "bpftool", "prog", "detach", "id", str(prog_id), "lsm",
-                ], check=False)
-                log.info("Detached program %s (id=%d)", p["name"], prog_id)
 
     run(["rm", "-rf", PIN_PATH], check=False)
     log.info("BPF programs unpinned from %s", PIN_PATH)

@@ -74,7 +74,7 @@ for cmd in python3 setpriv findmnt "$UGOW"; do
 done
 
 MNT=/mnt/$DRIVE
-BACKING=/mnt/.$DRIVE-backing
+BACKING=/mnt/.ugow/$DRIVE
 
 if [[ -z $TEST_UID ]]; then
   for ((u = 61000; u < 62000; u++)); do
@@ -84,6 +84,11 @@ fi
 [[ $TEST_UID =~ ^[1-9][0-9]*$ ]] || die "--uid must be a non-zero number"
 
 # ── Backend detection ─────────────────────────────────────────────────────
+
+# WSL's systemd does not mount securityfs, which holds the active LSM list and
+# the kmod's control files.
+mountpoint -q /sys/kernel/security \
+  || mount -t securityfs securityfs /sys/kernel/security 2>/dev/null
 
 MODE=
 BACKENDS=()
@@ -118,6 +123,7 @@ import errno, os, sys
 op, *a = sys.argv[1:]
 ops = {
     "stat":      lambda: os.stat(a[0]),
+    "list":      lambda: os.listdir(a[0]),
     "read":      lambda: os.close(os.open(a[0], os.O_RDONLY)),
     "write":     lambda: os.close(os.open(a[0], os.O_WRONLY | os.O_APPEND)),
     "create":    lambda: os.close(os.open(a[0], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o666)),
@@ -283,12 +289,17 @@ check_backend() {
     else
       fail "backing mount options lack nosuid/nodev: $opts"
     fi
+    # Everything written there skips the shim, so only root may reach it.
+    expect EACCES "the backing mount is closed to other users" stat "$BACKING"
+    expect OK "$MNT itself is open to other users" list "$MNT"
     ;;
   bpf)
     if [[ ,$lsm, == *,bpf,* ]]; then pass "bpf is an active LSM"; else fail "bpf is not in the active LSM list; hooks load but never run"; fi
     local loaded expected
-    loaded=$(bpftool prog show -j 2>/dev/null \
-      | python3 -c 'import json,sys; print(sum(p.get("name","").startswith("ugow_") for p in json.load(sys.stdin)))')
+    # Count this distro's pins, not the programs in the kernel: all WSL distros
+    # share one, so another distro's UGOW would be counted too. A pin exists
+    # only while its program is loaded and attached.
+    loaded=$(find /sys/fs/bpf/ugow -name 'ugow_*' | wc -l)
     if [[ -f $SCRIPT_DIR/bpf/ugow.bpf.c ]]; then
       expected=$(grep -c 'SEC("lsm/' "$SCRIPT_DIR/bpf/ugow.bpf.c")
       if [[ $loaded == "$expected" ]]; then pass "all $loaded BPF programs are loaded"; else fail "$loaded of $expected BPF programs are loaded"; fi
